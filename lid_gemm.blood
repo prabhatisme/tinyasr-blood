@@ -1,0 +1,82 @@
+namespace tinyasr_blood.lid_gemm
+
+pub const NR: u64 = 16
+
+pub struct Packed {
+    pub n: u64
+    pub k: u64
+    pub data: Vec<f32>
+}
+
+pub fn Packed.from_rows(b: [f32], n: u64, k: u64) -> Packed {
+    assert b.len() == n * k
+    let data = Vec.filled(((n + NR - 1) / NR) * k * NR, 0.0f32)
+    for j in 0..n {
+        for p in 0..k { data[((j / NR) * k + p) * NR + j % NR] = b[j * k + p] }
+    }
+    Packed { n, k, data }
+}
+
+pub fn Packed.from_cols(b: [f32], k: u64, n: u64) -> Packed {
+    assert b.len() == k * n
+    let data = Vec.filled(((n + NR - 1) / NR) * k * NR, 0.0f32)
+    for p in 0..k {
+        for j in 0..n { data[((j / NR) * k + p) * NR + j % NR] = b[p * n + j] }
+    }
+    Packed { n, k, data }
+}
+
+pub fn gemm(a: [f32], m: u64, b: Packed, bias: Option<[f32]>) -> Vec<f32> {
+    assert a.len() >= m * b.k
+    if bias is .Some(v) { assert v.len() >= b.n }
+    let out = Vec.filled(m * b.n, 0.0f32)
+    for panel in 0..(b.n + NR - 1) / NR {
+        for i in 0..m {
+            for lane in 0..NR {
+                let j = panel * NR + lane
+                if j >= b.n { continue }
+                let acc = if bias is .Some(v) { v[j] } else { 0.0f32 }
+                for p in 0..b.k { acc += a[i * b.k + p] * b.data[(panel * b.k + p) * NR + lane] }
+                out[i * b.n + j] = acc
+            }
+        }
+    }
+    out
+}
+
+pub fn dequant_q4(packed: [u8], scales: [f32], n: u64, group: u64) -> Vec<f32> {
+    assert group > 0 && n % group == 0 && n % 2 == 0
+    assert packed.len() >= n / 2 && scales.len() >= n / group
+    let out = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let b = packed[i / 2]
+        let code = if i % 2 == 0 { b & 15u8 } else { b >> 4 }
+        out[i] = (code.to_f32() - 8.0f32) * scales[i / group]
+    }
+    out
+}
+
+test "tinylid row and column packing match across panels" {
+    let rows = Vec.filled(19 * 3, 0.0f32)
+    let cols = Vec.filled(19 * 3, 0.0f32)
+    for j in 0..19u64 {
+        for p in 0..3u64 {
+            rows[j * 3 + p] = (j + p).to_f32() * 0.25f32
+            cols[p * 19 + j] = rows[j * 3 + p]
+        }
+    }
+    let a = [1.0f32, 2.0f32, -1.0f32, 2.0f32, 0.0f32, 3.0f32]
+    let bias = Vec.filled(19, 0.5f32)
+    let x = gemm(a, 2, Packed.from_rows(rows, 19, 3), .Some(bias))
+    let y = gemm(a, 2, Packed.from_cols(cols, 3, 19), .Some(bias))
+    assert x == y
+    assert x[0] == 0.5f32
+    assert x[19] == 2.0f32
+}
+
+test "tinylid GEMM accepts an empty output dimension" {
+    assert gemm([1.0f32], 1, Packed.from_rows([], 0, 1), .None).is_empty()
+}
+test "tinylid q4 groups use low then high nibbles" {
+    assert dequant_q4([0x98u8, 0x07u8], [1.0f32, 0.5f32], 4, 2) == [0.0f32, 1.0f32, -0.5f32, -4.0f32]
+}

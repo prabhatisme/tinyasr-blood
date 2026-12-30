@@ -1,0 +1,680 @@
+namespace tinyasr_blood.lid
+
+pub const SAMPLE_RATE: u32 = 16000
+priv const FFT: u64 = 400
+priv const HOP: u64 = 160
+priv const BINS: u64 = 201
+priv const MAX_SAMPLES: u64 = 480000
+
+@derive(Copy) pub enum Mode {
+    Fast
+    Exact
+}
+
+pub struct Layer {
+    pub ln1w: Vec<f32>
+    pub ln1b: Vec<f32>
+    pub qkv: tinyasr_blood.kernels.Linear
+    pub o: tinyasr_blood.kernels.Linear
+    pub ln2w: Vec<f32>
+    pub ln2b: Vec<f32>
+    pub fc1: tinyasr_blood.kernels.Linear
+    pub fc2: tinyasr_blood.kernels.Linear
+}
+
+pub struct Model {
+    pub n_mels: u64
+    pub d: u64
+    pub heads: u64
+    pub langs: Vec<str>
+    pub sisters: Vec<Vec<u64>>
+    pub mel_filters: tinyasr_blood.lid_gemm.Packed
+    pub conv1: tinyasr_blood.kernels.Linear
+    pub conv2: tinyasr_blood.kernels.Linear
+    pub layers: Vec<Layer>
+    pub ln_out_w: Vec<f32>
+    pub ln_out_b: Vec<f32>
+    pub pool: Vec<f32>
+    pub pool_b: f32
+    pub norm_w: Vec<f32>
+    pub norm_b: Vec<f32>
+    pub head: tinyasr_blood.kernels.Linear
+    pub vad: Option<tinyasr_blood.vad.Vad>
+}
+
+priv struct Reader { buf: Vec<u8>, pos: u64 }
+priv fn Reader.take(mut r: Reader, n: u64) -> Result<Vec<u8>, str> {
+    if n > r.buf.len() - r.pos { return .Err("model file truncated") }
+    let v = r.buf.slice(r.pos, r.pos + n)
+    r.pos += n
+    .Ok(v)
+}
+priv fn Reader.u8(mut r: Reader) -> Result<u8, str> { .Ok(r.take(1)?[0]) }
+priv fn Reader.u32(mut r: Reader) -> Result<u64, str> {
+    let b = r.take(4)?
+    .Ok(b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24)
+}
+priv fn f16(h: u16) -> f32 {
+    let sign = (h.to_u32() >> 15) << 31
+    let exp = (h.to_u32() >> 10) & 31u32
+    let mant = h.to_u32() & 1023u32
+    let bits = if exp == 0 {
+        if mant == 0 { sign }
+        else {
+            let e = 113u32
+            let m = mant
+            while m & 1024u32 == 0u32 {
+                m <<= 1
+                e -= 1
+            }
+            sign | e << 23 | (m & 1023u32) << 13
+        }
+    } else if exp == 31 { sign | 255u32 << 23 | mant << 13 }
+    else { sign | (exp + 112u32) << 23 | mant << 13 }
+    std.f32.from_bits(bits)
+}
+priv fn Reader.f32s(mut r: Reader, n: u64) -> Result<Vec<f32>, str> {
+    if n > 100000000 { return .Err("tensor too large") }
+    let b = r.take(n * 4)?
+    let v = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        let j = i * 4
+        let u = b[j].to_u32() | b[j + 1].to_u32() << 8 | b[j + 2].to_u32() << 16 | b[j + 3].to_u32() << 24
+        v[i] = std.f32.from_bits(u)
+    }
+    .Ok(v)
+}
+priv fn Reader.mat(mut r: Reader, rows: u64, cols: u64) -> Result<Vec<f32>, str> {
+    let kind = r.u8()?
+    if r.u32()? != rows || r.u32()? != cols { return .Err("unexpected tensor shape") }
+    if rows > 100000000 || cols > 100000000 || rows * cols > 100000000 { return .Err("tensor too large") }
+    let n = rows * cols
+    if kind == 0u8 { return r.f32s(n) }
+    if kind != 1u8 { return .Err("unknown tensor kind") }
+    let group = r.u32()?
+    if group == 0 || n % group != 0 || n % 2 != 0 { return .Err("bad quantization group") }
+    let raw_scales = r.take(n / group * 2)?
+    let scales = Vec.filled(n / group, 0.0f32)
+    for i in 0..scales.len() { scales[i] = f16(raw_scales[i * 2].to_u16() | raw_scales[i * 2 + 1].to_u16() << 8) }
+    let packed = r.take(n / 2)?
+    .Ok(tinyasr_blood.lid_gemm.dequant_q4(packed, scales, n, group))
+}
+priv fn Reader.linear(mut r: Reader, rows: u64, cols: u64, bias: bool) -> Result<tinyasr_blood.kernels.Linear, str> {
+    let w = r.mat(rows, cols)?
+    let b: Option<Vec<f32>> = if bias { .Some(r.mat(rows, 1)?) } else { .None }
+    .Ok(tinyasr_blood.kernels.Linear { w: .F32(tinyasr_blood.kernels.pack_rows(w, rows, cols)), b })
+}
+priv fn Reader.qkv(mut r: Reader, d: u64, scale: f32) -> Result<tinyasr_blood.kernels.Linear, str> {
+    let q = r.mat(d, d)?
+    let qb = r.mat(d, 1)?
+    let k = r.mat(d, d)?
+    let v = r.mat(d, d)?
+    let vb = r.mat(d, 1)?
+    let w = Vec.filled(3 * d * d, 0.0f32)
+    let b = Vec.filled(3 * d, 0.0f32)
+    for i in 0..d * d {
+        w[i] = q[i] * scale
+        w[d * d + i] = k[i]
+        w[2 * d * d + i] = v[i]
+    }
+    for i in 0..d {
+        b[i] = qb[i] * scale
+        b[2 * d + i] = vb[i]
+    }
+    .Ok(tinyasr_blood.kernels.Linear { w: .F32(tinyasr_blood.kernels.pack_rows(w, 3 * d, d)), b: .Some(b) })
+}
+priv fn renamed(code: str) -> str {
+    if code == "ckb" { "ku-Sorani" } else if code == "kmr" { "ku-Kurmanji" } else { code.clone() }
+}
+priv fn base(code: str) -> str {
+    for i in 0..code.len() { if code.byte(i) == 45u8 || code.byte(i) == 95u8 { return code[0..i].clone() } }
+    code.clone()
+}
+priv fn equals(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+priv fn group(code: str) -> u64 {
+    let groups = ["uk,ru,be", "id,ms", "bs,hr,sr", "cs,sk", "da,no,nb,nn", "hi,ur,mr", "bg,mk", "zh,yue", "th,lo"]
+    for i in 0..groups.len() {
+        for v in groups[i].split(",") { if equals(v, code) { return i + 1 } }
+    }
+    0
+}
+pub fn Model.from_bytes(bytes: [u8]) -> Result<Model, str> {
+    let r = Reader { buf: bytes.to_vec(), pos: 0 }
+    if r.take(4)? != [84u8, 76u8, 73u8, 68u8] || r.u32()? != 1 { return .Err("not a tinylid v1 model file") }
+    let n_mels = r.u32()?
+    let d = r.u32()?
+    let heads = r.u32()?
+    let n_layers = r.u32()?
+    let n_langs = r.u32()?
+    if heads == 0 || d == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || n_mels == 0 || n_mels > 1024 || d > 8192 || n_langs > 4096 { return .Err("bad model header") }
+    let ffns = Vec.new<u64>()
+    for _ in 0..n_layers {
+        let f = r.u32()?
+        if f > 65536 { return .Err("bad model header") }
+        ffns.push(f)
+    }
+    let langs = Vec.new<str>()
+    let names = Vec.new<Vec<str>>()
+    for _ in 0..n_langs {
+        let raw = std.text.from_utf8(r.take(r.u8()?.to_u64())?) catch { _ => return .Err("bad language code") }
+        let parts = raw.split("\u{0}")
+        langs.push(renamed(parts[0]))
+        let sister = Vec.new<str>()
+        if parts.len() > 1 { for x in parts[1].split(",") { if !x.is_empty() { sister.push(renamed(x)) } } }
+        names.push(sister)
+    }
+    let sisters = Vec.new<Vec<u64>>()
+    let explicit = false
+    for n in names { if !n.is_empty() { explicit = true } }
+    for i in 0..langs.len() {
+        let xs = Vec.new<u64>()
+        for j in 0..langs.len() {
+            if i == j { continue }
+            if explicit {
+                for code in names[i] {
+                    if equals(code, langs[j]) {
+                        xs.push(j)
+                        break
+                    }
+                }
+            } else if group(langs[i]) != 0 && group(langs[i]) == group(langs[j]) { xs.push(j) }
+        }
+        sisters.push(xs)
+    }
+    let mel_filters = tinyasr_blood.lid_gemm.Packed.from_rows(r.f32s(n_mels * BINS)?, n_mels, BINS)
+    let conv1 = r.linear(d, n_mels * 3, true)?
+    let conv2 = r.linear(d, d * 3, true)?
+    let layers = Vec.new<Layer>()
+    let scale = 1.0f32 / std.f32.sqrt((d / heads).to_f32())
+    for f in ffns {
+        layers.push(Layer {
+            ln1w: r.mat(d, 1)?, ln1b: r.mat(d, 1)?,
+            qkv: r.qkv(d, scale)?, o: r.linear(d, d, true)?,
+            ln2w: r.mat(d, 1)?, ln2b: r.mat(d, 1)?,
+            fc1: r.linear(f, d, true)?, fc2: r.linear(d, f, true)?
+        })
+    }
+    let ln_out_w = r.mat(d, 1)?
+    let ln_out_b = r.mat(d, 1)?
+    let pool = r.mat(1, d)?
+    let pool_b = r.mat(1, 1)?[0]
+    let norm_w = r.mat(d, 1)?
+    let norm_b = r.mat(d, 1)?
+    let head = r.linear(n_langs, d, true)?
+    if r.pos != r.buf.len() { return .Err("trailing bytes in model file") }
+    .Ok(Model { n_mels, d, heads, langs, sisters, mel_filters, conv1, conv2, layers, ln_out_w, ln_out_b, pool, pool_b, norm_w, norm_b, head, vad: .None })
+}
+
+pub fn Model.languages(m: Model) -> Vec<str> { m.langs.clone() }
+pub fn Model.set_vad(mut m: Model, bytes: [u8]) -> Result<(), str> {
+    m.vad = .Some(tinyasr_blood.vad.Vad.from_onnx(bytes)?)
+    .Ok(())
+}
+pub fn Model.has_vad(m: Model) -> bool { m.vad.is_some() }
+
+priv fn allows(allowed: str, lang: str) -> bool {
+    equals(allowed, lang) || equals(base(allowed), lang) || (base(allowed).len() == allowed.len() && equals(allowed, base(lang)))
+}
+pub fn Model.restrict(m: Model, probs: [f32], allowed: [str]) -> Vec<f32> {
+    let n = std.num.min(probs.len(), m.langs.len())
+    let ok = Vec.filled(n, false)
+    let any = false
+    for i in 0..n {
+        for c in allowed {
+            if allows(c, m.langs[i]) {
+                ok[i] = true
+                any = true
+            }
+        }
+    }
+    if !any { return probs.to_vec() }
+    let other: Option<u64> = .None
+    for i in 0..n {
+        if m.langs[i] == "other" {
+            other = .Some(i)
+            break
+        }
+    }
+    let out = Vec.filled(probs.len(), 0.0f32)
+    for i in 0..n {
+        if ok[i] || other == .Some(i) {
+            out[i] += probs[i]
+            continue
+        }
+        let best: Option<u64> = .None
+        for j in m.sisters[i] { if j < n && ok[j] && (best.is_none() || probs[j] > probs[best.unwrap_or(0)]) { best = .Some(j) } }
+        if best is .Some(j) { out[j] += probs[i] }
+        else if other is .Some(j) { out[j] += probs[i] }
+    }
+    let sum = 0.0f32
+    for v in out { sum += v }
+    if sum > 0.0f32 { for i in 0..out.len() { out[i] /= sum } }
+    out
+}
+pub fn Model.pick(m: Model, probs: [f32], candidates: [str]) -> Option<(str, f32)> {
+    let p = m.restrict(probs, candidates)
+    let best: Option<u64> = .None
+    for i in 0..std.num.min(p.len(), m.langs.len()) {
+        let listed = false
+        if candidates.is_empty() { listed = m.langs[i] != "other" && m.langs[i] != "nospeech" }
+        else { for c in candidates { if allows(c, m.langs[i]) { listed = true } } }
+        if listed && (best.is_none() || p[i] > p[best.unwrap_or(0)]) { best = .Some(i) }
+    }
+    let .Some(i) = best else { return .None }
+    let code = m.langs[i].clone()
+    for c in candidates { if allows(c, code) && c.len() >= code.len() { return .Some((c.clone(), p[i])) } }
+    .Some((code, p[i]))
+}
+
+pub fn Model.speech_ranges(m: Model, audio: [f32]) -> Option<Vec<(u64, u64)>> {
+    let .Some(vad) = m.vad else { return .None }
+    let st = tinyasr_blood.vad.VadState.new()
+    let ranges = Vec.new<(u64, u64)>()
+    let start: Option<u64> = .None
+    let quiet: Option<u64> = .None
+    let end = 0u64
+    for at in 0..audio.len() / tinyasr_blood.vad.CHUNK {
+        let i = at * tinyasr_blood.vad.CHUNK
+        let p = vad.chunk(mut st, audio[i..i + tinyasr_blood.vad.CHUNK])
+        end = i + tinyasr_blood.vad.CHUNK
+        if start is .None {
+            if p > 0.5f32 {
+                start = .Some(i)
+                quiet = .None
+            }
+        } else if p > 0.35f32 { quiet = .None }
+        else {
+            if quiet.is_none() { quiet = .Some(i) }
+            if i + tinyasr_blood.vad.CHUNK - quiet.unwrap_or(i) >= 1600 {
+                let s = start.unwrap_or(0)
+                let q = quiet.unwrap_or(i)
+                if q - s >= 4000 { ranges.push((s, q)) }
+                start = .None
+                quiet = .None
+            }
+        }
+    }
+    if start is .Some(s) {
+        let e = quiet.unwrap_or(end)
+        if e - s >= 4000 { ranges.push((s, e)) }
+    }
+    let out = Vec.new<(u64, u64)>()
+    for r in ranges {
+        let s = if r.0 > 3200 { r.0 - 3200 } else { 0u64 }
+        let e = std.num.min(r.1 + 3200, audio.len())
+        if !out.is_empty() && s <= out[out.len() - 1].1 {
+            let last = out.len() - 1
+            out[last] = (out[last].0, std.num.max(out[last].1, e))
+        } else { out.push((s, e)) }
+    }
+    .Some(out)
+}
+
+pub fn Model.speech(m: Model, audio: [f32]) -> Option<Vec<f32>> {
+    let .Some(ranges) = m.speech_ranges(audio) else { return .None }
+    let out = Vec.new<f32>()
+    for r in ranges { for i in r.0..r.1 { out.push(audio[i]) } }
+    .Some(out)
+}
+
+priv fn norm(x: [f32], rows: u64, d: u64, w: [f32], b: [f32]) -> Vec<f32> {
+    let out = Vec.filled(rows * d, 0.0f32)
+    for i in 0..rows {
+        let n = tinyasr_blood.kernels.layernorm(x[i * d..(i + 1) * d], w, b, 0.00001f32)
+        for j in 0..d { out[i * d + j] = n[j] }
+    }
+    out
+}
+priv fn gelu(x: f32) -> f32 {
+    0.5f32 * x * (1.0f32 + std.f32.tanh(0.7978845608f32 * (x + 0.044715f32 * x * x * x)))
+}
+priv fn im2col(x: [f32], frames: u64, ch: u64, stride: u64) -> Vec<f32> {
+    tinyasr_blood.kernels.im2col3(x, frames, ch, stride)
+}
+priv fn positions(t: u64, d: u64) -> Vec<f32> {
+    let out = Vec.filled(t * d, 0.0f32)
+    let half = d / 2
+    if half <= 1 { return out }
+    let inc = std.f64.ln(10000.0f64) / (half - 1).to_f64()
+    for i in 0..t {
+        for j in 0..half {
+            let a = i.to_f64() * std.f64.exp(-inc * j.to_f64())
+            out[i * d + j] = std.f64.sin(a).to_f32()
+            out[i * d + half + j] = std.f64.cos(a).to_f32()
+        }
+    }
+    out
+}
+pub fn Model.log_mel(m: Model, audio: [f32]) -> Vec<f32> {
+    assert audio.len() >= 320 && audio.len() % HOP == 0
+    let frames = audio.len() / HOP
+    let power = Vec.filled(frames * BINS, 0.0f32)
+    let co = Vec.filled(BINS * FFT, 0.0f32)
+    let si = Vec.filled(BINS * FFT, 0.0f32)
+    let hann = Vec.filled(FFT, 0.0f32)
+    for k in 0..BINS {
+        for j in 0..FFT {
+            let a = -2.0f64 * 3.141592653589793f64 * k.to_f64() * j.to_f64() / FFT.to_f64()
+            co[k * FFT + j] = std.f64.cos(a).to_f32()
+            si[k * FFT + j] = std.f64.sin(a).to_f32()
+        }
+    }
+    for j in 0..FFT {
+        hann[j] = (0.5f64 - 0.5f64 * std.f64.cos(2.0f64 * 3.141592653589793f64 * j.to_f64() / FFT.to_f64())).to_f32()
+    }
+    for t in 0..frames {
+        for k in 0..BINS {
+            let re = 0.0f32
+            let im = 0.0f32
+            for j in 0..FFT {
+                let at = (t * HOP + j).to_i64() - 200
+                let last = audio.len().to_i64() - 1
+                if at < 0 { at = -at }
+                if at > last { at = 2 * last - at }
+                at = std.num.clamp(at, 0i64, last)
+                let x = audio[at.to_u64()] * hann[j]
+                re += x * co[k * FFT + j]
+                im += x * si[k * FFT + j]
+            }
+            power[t * BINS + k] = re * re + im * im
+        }
+    }
+    let mel = tinyasr_blood.lid_gemm.gemm(power, frames, m.mel_filters, .None)
+    let max = -1000000.0f32
+    for i in 0..mel.len() {
+        mel[i] = std.f32.ln(std.f32.max(mel[i], 0.0000000001f32)) * 0.4342944819f32
+        max = std.f32.max(max, mel[i])
+    }
+    for i in 0..mel.len() { mel[i] = (std.f32.max(mel[i], max - 8.0f32) + 4.0f32) / 4.0f32 }
+    mel
+}
+priv fn layer(m: Model, x: [f32], t: u64, rows: u64, l: Layer) -> Vec<f32> {
+    let d = m.d
+    let dh = d / m.heads
+    let h = norm(x, t, d, l.ln1w, l.ln1b)
+    let qkv = l.qkv.apply(h, t)
+    let ctx = Vec.filled(rows * d, 0.0f32)
+    for hd in 0..m.heads {
+        for i in 0..rows {
+            let scores = Vec.filled(t, 0.0f32)
+            for j in 0..t {
+                for z in 0..dh { scores[j] += qkv[i * 3 * d + hd * dh + z] * qkv[j * 3 * d + d + hd * dh + z] }
+            }
+            let weights = tinyasr_blood.kernels.softmax(scores)
+            for j in 0..t {
+                for z in 0..dh { ctx[i * d + hd * dh + z] += weights[j] * qkv[j * 3 * d + 2 * d + hd * dh + z] }
+            }
+        }
+    }
+    let projected = l.o.apply(ctx, rows)
+    let out = x[0..rows * d].to_vec()
+    for i in 0..out.len() { out[i] += projected[i] }
+    let h2 = norm(out, rows, d, l.ln2w, l.ln2b)
+    let f = l.fc1.apply(h2, rows)
+    for i in 0..f.len() { f[i] = gelu(f[i]) }
+    let ff = l.fc2.apply(f, rows)
+    for i in 0..out.len() { out[i] += ff[i] }
+    out
+}
+pub fn Model.predict(m: Model, audio: [f32], mode: Mode) -> Vec<f32> {
+    let n = std.num.min(audio.len(), MAX_SAMPLES)
+    let padded = if mode is .Exact { MAX_SAMPLES } else { std.num.max(1u64, (n + 319) / 320) * 320 }
+    let x = Vec.filled(padded, 0.0f32)
+    for i in 0..n { x[i] = audio[i] }
+    let mel = m.log_mel(x)
+    let frames = padded / HOP
+    let valid = std.num.clamp(n / 320, 1u64, frames / 2)
+    let col = im2col(mel, frames, m.n_mels, 1)
+    let h = m.conv1.apply(col, frames)
+    for i in 0..h.len() { h[i] = gelu(h[i]) }
+    let t = frames / 2
+    let col2 = im2col(h, frames, m.d, 2)
+    let encoded = m.conv2.apply(col2, t)
+    let pos = positions(t, m.d)
+    for i in 0..encoded.len() { encoded[i] = gelu(encoded[i]) + pos[i] }
+    for i in 0..m.layers.len() {
+        let rows = if i + 1 == m.layers.len() { valid } else { t }
+        encoded = layer(m, encoded, t, rows, m.layers[i])
+    }
+    let final_rows = if m.layers.is_empty() { t } else { valid }
+    let h3 = norm(encoded, final_rows, m.d, m.ln_out_w, m.ln_out_b)
+    let score = Vec.filled(valid, 0.0f32)
+    for i in 0..valid {
+        score[i] = m.pool_b
+        for j in 0..m.d { score[i] += h3[i * m.d + j] * m.pool[j] }
+    }
+    let prob = tinyasr_blood.kernels.softmax(score)
+    let pooled = Vec.filled(m.d, 0.0f32)
+    for i in 0..valid { for j in 0..m.d { pooled[j] += prob[i] * h3[i * m.d + j] } }
+    let normalized = norm(pooled, 1, m.d, m.norm_w, m.norm_b)
+    tinyasr_blood.kernels.softmax(m.head.apply(normalized, 1))
+}
+pub fn Model.detect(m: Model, audio: [f32], candidates: [str]) -> Option<(str, f32)> {
+    let speech = m.speech(audio)
+    let x = if speech is .Some(v) { v } else { audio.to_vec() }
+    if x.is_empty() { return .None }
+    m.pick(m.predict(x, .Fast), candidates)
+}
+
+pub fn Model.top(m: Model, probs: [f32], count: u64) -> Vec<(str, f32)> {
+    let out = Vec.new<(str, f32)>()
+    let taken = Vec.filled(std.num.min(probs.len(), m.langs.len()), false)
+    for _ in 0..std.num.min(count, taken.len()) {
+        let best: Option<u64> = .None
+        for i in 0..taken.len() {
+            if !taken[i] && (best.is_none() || probs[i] > probs[best.unwrap_or(0)]) { best = .Some(i) }
+        }
+        if best is .Some(i) {
+            taken[i] = true
+            out.push((m.langs[i].clone(), probs[i]))
+        }
+    }
+    out
+}
+pub fn first_30s(audio: [f32], rate: u32) -> Vec<f32> {
+    let n = MAX_SAMPLES * rate.to_u64() / SAMPLE_RATE.to_u64() + 1024
+    audio[0..std.num.min(audio.len(), n)].to_vec()
+}
+priv fn gcd(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+pub fn resample(input: [f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || input.is_empty() { return input.to_vec() }
+    if from < 1000 || from > 768000 || to < 1000 || to > 768000 { return [] }
+    let g = gcd(from.to_u64(), to.to_u64())
+    let up = to.to_u64() / g
+    let down = from.to_u64() / g
+    let cutoff = std.num.min(to.to_f64() / from.to_f64(), 1.0f64)
+    let half = std.f64.ceil(16.0f64 / cutoff).to_u64()
+    let taps = 2 * half
+    let phases = std.num.min(up, 4096u64)
+    let table = Vec.filled(phases * taps, 0.0f32)
+    for ph in 0..phases {
+        let frac = ph.to_f64() / phases.to_f64()
+        let norm = 0.0f64
+        for j in 0..taps {
+            let dist = (j.to_i64() - half.to_i64() + 1).to_f64() - frac
+            let x = dist * cutoff
+            let sinc = if std.f64.abs(x) < 0.000000001f64 { 1.0f64 }
+                else { std.f64.sin(3.141592653589793f64 * x) / (3.141592653589793f64 * x) }
+            let win = std.num.max(0.0f64, 0.5f64 + 0.5f64 * std.f64.cos(3.141592653589793f64 * dist / half.to_f64()))
+            let w = sinc * win
+            table[ph * taps + j] = w.to_f32()
+            norm += w
+        }
+        if std.f64.abs(norm) > 0.0f64 {
+            for j in 0..taps { table[ph * taps + j] /= norm.to_f32() }
+        }
+    }
+    let out_len = input.len() * up / down
+    let out = Vec.filled(out_len, 0.0f32)
+    for i in 0..out_len {
+        let pos = i * down
+        let center = pos / up
+        let phase = (pos % up) * phases / up
+        let start = center.to_i64() - half.to_i64() + 1
+        let acc = 0.0f32
+        let norm = 0.0f32
+        for j in 0..taps {
+            let at = start + j.to_i64()
+            if at >= 0 && at.to_u64() < input.len() {
+                let w = table[phase * taps + j]
+                acc += input[at.to_u64()] * w
+                norm += w
+            }
+        }
+        out[i] = if start >= 0 && (start.to_u64() + taps) <= input.len() { acc }
+            else if std.f32.abs(norm) > 0.000000001f32 { acc / norm }
+            else { 0.0f32 }
+    }
+    out
+}
+pub fn Model.predict_resampled(m: Model, audio: [f32], sample_rate: u32, mode: Mode) -> Vec<f32> {
+    if sample_rate == SAMPLE_RATE { return m.predict(audio, mode) }
+    if sample_rate < 1000 || sample_rate > 768000 { return [] }
+    m.predict(resample(first_30s(audio, sample_rate), sample_rate, SAMPLE_RATE), mode)
+}
+pub fn Model.log_mel_30s(m: Model, audio: [f32]) -> Vec<f32> {
+    let x = Vec.filled(MAX_SAMPLES, 0.0f32)
+    for i in 0..std.num.min(audio.len(), MAX_SAMPLES) { x[i] = audio[i] }
+    let mel = m.log_mel(x)
+    let frames = MAX_SAMPLES / HOP
+    let out = Vec.filled(m.n_mels * frames, 0.0f32)
+    for t in 0..frames {
+        for j in 0..m.n_mels { out[j * frames + t] = mel[t * m.n_mels + j] }
+    }
+    out
+}
+
+priv fn put_u32(mut b: Vec<u8>, n: u32) {
+    b.push((n & 255u32).to_u8())
+    b.push(((n >> 8) & 255u32).to_u8())
+    b.push(((n >> 16) & 255u32).to_u8())
+    b.push((n >> 24).to_u8())
+}
+priv fn put_mat(mut b: Vec<u8>, rows: u64, cols: u64, value: f32) {
+    b.push(0u8)
+    put_u32(mut b, rows.to_u32())
+    put_u32(mut b, cols.to_u32())
+    let bits = value.to_bits()
+    for _ in 0..rows * cols { put_u32(mut b, bits) }
+}
+pub fn synthetic_bytes() -> Vec<u8> { synthetic_with_layers(0) }
+pub fn synthetic_with_layers(layer_count: u32) -> Vec<u8> {
+    let b = std.bytes.of_str("TLID")
+    put_u32(mut b, 1)
+    put_u32(mut b, 1)
+    put_u32(mut b, 2)
+    put_u32(mut b, 1)
+    put_u32(mut b, layer_count)
+    put_u32(mut b, 2)
+    for _ in 0..layer_count { put_u32(mut b, 4) }
+    for code in ["en", "ru"] {
+        b.push(code.len().to_u8())
+        for c in std.bytes.of_str(code) { b.push(c) }
+    }
+    for _ in 0..BINS { put_u32(mut b, 0) }
+    put_mat(mut b, 2, 3, 0.0f32)
+    put_mat(mut b, 2, 1, 0.0f32)
+    put_mat(mut b, 2, 6, 0.0f32)
+    put_mat(mut b, 2, 1, 0.0f32)
+    for _ in 0..layer_count {
+        put_mat(mut b, 2, 1, 1.0f32)
+        put_mat(mut b, 2, 1, 0.0f32)
+        put_mat(mut b, 2, 2, 0.0f32)
+        put_mat(mut b, 2, 1, 0.0f32)
+        put_mat(mut b, 2, 2, 0.0f32)
+        put_mat(mut b, 2, 2, 0.0f32)
+        put_mat(mut b, 2, 1, 0.0f32)
+        put_mat(mut b, 2, 2, 0.0f32)
+        put_mat(mut b, 2, 1, 0.0f32)
+        put_mat(mut b, 2, 1, 1.0f32)
+        put_mat(mut b, 2, 1, 0.0f32)
+        put_mat(mut b, 4, 2, 0.0f32)
+        put_mat(mut b, 4, 1, 0.0f32)
+        put_mat(mut b, 2, 4, 0.0f32)
+        put_mat(mut b, 2, 1, 0.0f32)
+    }
+    put_mat(mut b, 2, 1, 1.0f32)
+    put_mat(mut b, 2, 1, 0.0f32)
+    put_mat(mut b, 1, 2, 0.0f32)
+    put_mat(mut b, 1, 1, 0.0f32)
+    put_mat(mut b, 2, 1, 1.0f32)
+    put_mat(mut b, 2, 1, 0.0f32)
+    put_mat(mut b, 2, 2, 0.0f32)
+    put_mat(mut b, 2, 1, 0.0f32)
+    b
+}
+
+test "tinylid loads synthetic v1 and detects one candidate" {
+    let .Ok(m) = Model.from_bytes(synthetic_bytes()) else {
+        assert false
+        return
+    }
+    assert m.languages() == ["en", "ru"]
+    assert !m.has_vad()
+    assert m.detect([], ["en"]).is_none()
+    let audio = Vec.filled(320, 0.0f32)
+    let p = m.predict(audio, .Fast)
+    assert p.len() == 2
+    assert std.f32.abs(p[0] + p[1] - 1.0f32) < 0.0001f32
+    assert m.detect(audio, ["ru"]) == .Some(("ru", 1.0f32))
+}
+test "tinylid rejects malformed binary and quantization groups" {
+    assert Model.from_bytes([]).is_err()
+    let b = synthetic_bytes()
+    assert Model.from_bytes(b[0..b.len() - 1]).is_err()
+    let q = Vec.new<u8>()
+    q.push(1u8)
+    put_u32(mut q, 2)
+    put_u32(mut q, 2)
+    put_u32(mut q, 3)
+    let r = Reader { buf: q, pos: 0 }
+    assert r.mat(2, 2).is_err()
+}
+test "tinylid transformer and Silero VAD use synthetic models" {
+    let .Ok(m) = Model.from_bytes(synthetic_with_layers(1)) else {
+        assert false
+        return
+    }
+    let audio = Vec.filled(640, 0.0f32)
+    let probs = m.predict(audio, .Fast)
+    assert probs.len() == 2
+    assert std.f32.abs(probs[0] - 0.5f32) < 0.0001f32
+    assert m.set_vad(tinyasr_blood.vad.synthetic_onnx_bytes()).is_ok()
+    assert m.has_vad()
+    let .Some(ranges) = m.speech_ranges(Vec.filled(8192, 0.0f32)) else {
+        assert false
+        return
+    }
+    assert ranges.is_empty()
+    assert m.detect(audio, ["en", "ru"]).is_none()
+}
+test "tinylid code restriction, ranking and resampling" {
+    let .Ok(m) = Model.from_bytes(synthetic_bytes()) else {
+        assert false
+        return
+    }
+    assert m.top([0.2f32, 0.8f32], 2) == [("ru", 0.8f32), ("en", 0.2f32)]
+    assert m.restrict([0.2f32, 0.8f32], ["en-US"]) == [1.0f32, 0.0f32]
+    assert m.pick([0.2f32, 0.8f32], ["en-US"]) == .Some(("en-US", 1.0f32))
+    assert m.pick([0.2f32, 0.8f32], []) == .Some(("ru", 0.8f32))
+    assert resample([1.0f32, 1.0f32, 1.0f32, 1.0f32], 8000, 16000).len() == 8
+    assert resample([1.0f32], 999, 16000).is_empty()
+    assert m.predict_resampled([], 999, .Fast).is_empty()
+}
+test "tinylid decodes valid q4 tensor scales" {
+    let q = Vec.new<u8>()
+    q.push(1u8)
+    put_u32(mut q, 1)
+    put_u32(mut q, 4)
+    put_u32(mut q, 2)
+    q.push(0u8)
+    q.push(60u8)
+    q.push(0u8)
+    q.push(60u8)
+    q.push(0x98u8)
+    q.push(0x07u8)
+    let r = Reader { buf: q, pos: 0 }
+    assert r.mat(1, 4) == .Ok([0.0f32, 1.0f32, -1.0f32, -8.0f32])
+}

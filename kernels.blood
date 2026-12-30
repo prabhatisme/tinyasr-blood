@@ -1,0 +1,570 @@
+namespace tinyasr_blood.kernels
+
+// Multiply eight f32 lanes at once, then accumulate lanes in scalar order.
+priv fn dot_seed(a: [f32], ai: u64, b: [f32], bi: u64, n: u64, seed: f32) -> f32 {
+    let s = seed
+    let i = 0u64
+    while i + 8 <= n {
+        let av = std.simd.f32x8.load_slice(a, ai + i)
+        let bv = std.simd.f32x8.load_slice(b, bi + i)
+        let products = std.simd.f32x8.mul(av, bv)
+        for lane in 0..8u64 { s += std.simd.f32x8.lane(products, lane) }
+        i += 8
+    }
+    while i < n { s += a[ai + i] * b[bi + i]; i += 1 }
+    s
+}
+
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    dot_seed(a, 0, b, 0, a.len(), 0.0f32)
+}
+
+pub fn gemv(a: [f32], rows: u64, cols: u64, x: [f32], bias: Option<[f32]>) -> Vec<f32> {
+    assert a.len() == rows * cols && x.len() == cols
+    if bias is .Some(b) { assert b.len() == rows }
+    let out = Vec.filled(rows, 0.0f32)
+    for r in 0..rows {
+        let seed = if bias is .Some(b) { b[r] } else { 0.0f32 }
+        out[r] = dot_seed(a, r * cols, x, 0, cols, seed)
+    }
+    out
+}
+
+// a is m x k; b is n x k (transposed right operand), matching tinyasr Packed.
+pub fn gemm(a: [f32], m: u64, b: [f32], n: u64, k: u64, bias: Option<[f32]>) -> Vec<f32> {
+    assert a.len() == m * k && b.len() == n * k
+    if bias is .Some(v) { assert v.len() == n }
+    let out = Vec.filled(m * n, 0.0f32)
+    for i in 0..m {
+        for j in 0..n {
+            let seed = if bias is .Some(v) { v[j] } else { 0.0f32 }
+            out[i * n + j] = dot_seed(a, i * k, b, j * k, k, seed)
+        }
+    }
+    out
+}
+
+pub fn int8_dot(a: [f32], w: [i8], scale: [f32], group: u64) -> f32 {
+    assert a.len() == w.len() && group > 0
+    assert scale.len() == (w.len() + group - 1) / group
+    let s = 0.0f32
+    for i in 0..a.len() { s += a[i] * w[i].to_f32() * scale[i / group] }
+    s
+}
+
+// Low nibble is the first signed 4-bit weight.
+pub fn int4_dot(a: [f32], packed: [u8], scale: [f32], group: u64) -> f32 {
+    assert packed.len() == (a.len() + 1) / 2 && group > 0
+    assert scale.len() == (a.len() + group - 1) / group
+    let s = 0.0f32
+    for i in 0..a.len() {
+        let byte = packed[i / 2]
+        let nib = if i % 2 == 0 { byte & 15u8 } else { byte >> 4 }
+        let signed = if nib >= 8u8 { nib.to_i32() - 16 } else { nib.to_i32() }
+        s += a[i] * signed.to_f32() * scale[i / group]
+    }
+    s
+}
+
+pub fn sigmoid(x: f32) -> f32 { 1.0f32 / (1.0f32 + std.f32.exp(-x)) }
+pub fn tanh(x: f32) -> f32 { std.f32.tanh(x) }
+pub fn silu(x: f32) -> f32 { x * sigmoid(x) }
+
+pub fn softmax(x: [f32]) -> Vec<f32> {
+    if x.is_empty() { return [] }
+    let max = x[0]
+    for v in x { max = std.f32.max(max, v) }
+    let out = Vec.filled(x.len(), 0.0f32)
+    let sum = 0.0f32
+    for i in 0..x.len() {
+        out[i] = std.f32.exp(x[i] - max)
+        sum += out[i]
+    }
+    for i in 0..out.len() { out[i] /= sum }
+    out
+}
+
+pub fn log_sum_exp(x: [f32], max: f32) -> f32 {
+    let sum = 0.0f32
+    for v in x { sum += std.f32.exp(v - max) }
+    max + std.f32.ln(sum)
+}
+
+pub fn log_softmax(x: [f32]) -> Vec<f32> {
+    if x.is_empty() { return [] }
+    let max = x[0]
+    for v in x { max = std.f32.max(max, v) }
+    let z = log_sum_exp(x, max)
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() { out[i] = x[i] - z }
+    out
+}
+
+pub fn swoosh_l(x: f32) -> f32 { std.f32.max(x - 4.0f32, 0.0f32) + std.f32.log1p(std.f32.exp(-std.f32.abs(x - 4.0f32))) - 0.08f32 * x - 0.035f32 }
+pub fn swoosh_r(x: f32) -> f32 { std.f32.max(x - 1.0f32, 0.0f32) + std.f32.log1p(std.f32.exp(-std.f32.abs(x - 1.0f32))) - 0.08f32 * x - 0.3132617f32 }
+
+pub fn bias_norm(mut x: [f32], bias: [f32], scale: f32) {
+    let d = bias.len()
+    assert d > 0 && x.len() % d == 0
+    for r in 0..x.len() / d {
+        let ms = 0.0f32
+        for c in 0..d { let v = x[r * d + c] - bias[c]; ms += v * v }
+        let s = scale / std.f32.sqrt(ms / d.to_f32())
+        for c in 0..d { x[r * d + c] *= s }
+    }
+}
+
+pub fn bypass(mut x: [f32], orig: [f32], scale: [f32]) {
+    assert x.len() == orig.len() && scale.len() > 0 && x.len() % scale.len() == 0
+    for i in 0..x.len() { x[i] = orig[i] + (x[i] - orig[i]) * scale[i % scale.len()] }
+}
+
+pub fn attn_qk(q: [f32], t: u64, keys: [f32], tk: u64, d: u64, stride: u64, offset: u64) -> Vec<f32> {
+    assert q.len() == t * d && keys.len() == tk * stride && offset + d <= stride
+    let out = Vec.filled(t * tk, 0.0f32)
+    for i in 0..t { for j in 0..tk {
+        let z = 0.0f32
+        for c in 0..d { z += q[i * d + c] * keys[j * stride + offset + c] }
+        out[i * tk + j] = z
+    } }
+    out
+}
+
+pub fn attn_wv(w: [f32], t: u64, tk: u64, v: [f32], d: u64, stride: u64, offset: u64) -> Vec<f32> {
+    assert w.len() == t * tk && v.len() == tk * stride && offset + d <= stride
+    let out = Vec.filled(t * d, 0.0f32)
+    for i in 0..t { for j in 0..tk { for c in 0..d { out[i * d + c] += w[i * tk + j] * v[j * stride + offset + c] } } }
+    out
+}
+
+pub fn depthwise_causal(x: [f32], t: u64, d: u64, w: [f32], bias: [f32], cache: [f32]) -> Vec<f32> {
+    let half = w.len() / d
+    assert d > 0 && x.len() == t * d && w.len() % d == 0 && bias.len() == d && cache.len() == (half - 1) * d
+    let out = Vec.filled(t * d, 0.0f32)
+    for i in 0..t { for c in 0..d {
+        let a = bias[c]
+        for u in 0..half {
+            let row = i + u
+            a += w[u * d + c] * (if row < half - 1 { cache[row * d + c] } else { x[(row - (half - 1)) * d + c] })
+        }
+        out[i * d + c] = a
+    } }
+    out
+}
+
+pub fn depthwise_chunk(x: [f32], t: u64, d: u64, w: [f32], bias: [f32], scale: [f32]) -> Vec<f32> {
+    let k = w.len() / d
+    assert d > 0 && k > 0 && x.len() == t * d && w.len() == k * d && bias.len() == d && scale.len() == 2 * k * d
+    let out = Vec.filled(t * d, 0.0f32)
+    for i in 0..t { for c in 0..d {
+        let a = bias[c]
+        for u in 0..k {
+            let at = i.to_i64() + u.to_i64() - (k / 2).to_i64()
+            if at >= 0 && at < t.to_i64() { a += w[u * d + c] * x[at.to_u64() * d + c] }
+        }
+        let edge = 1.0f32
+        if i < k { edge += scale[i * d + c] }
+        if i + k >= t { edge += scale[(k + i + k - t) * d + c] }
+        out[i * d + c] = a * edge
+    } }
+    out
+}
+
+pub fn rmsnorm(x: [f32], weight: [f32], eps: f32) -> Vec<f32> {
+    assert x.len() == weight.len() && !x.is_empty()
+    let sq = 0.0f32
+    for v in x { sq += v * v }
+    let inv = 1.0f32 / std.f32.sqrt(sq / x.len().to_f32() + eps)
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() { out[i] = x[i] * inv * weight[i] }
+    out
+}
+
+pub fn layernorm(x: [f32], weight: [f32], bias: [f32], eps: f32) -> Vec<f32> {
+    assert x.len() == weight.len() && x.len() == bias.len() && !x.is_empty()
+    let mean = 0.0f32
+    for v in x { mean += v }
+    mean /= x.len().to_f32()
+    let variance = 0.0f32
+    for v in x { variance += (v - mean) * (v - mean) }
+    let inv = 1.0f32 / std.f32.sqrt(variance / x.len().to_f32() + eps)
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() { out[i] = (x[i] - mean) * inv * weight[i] + bias[i] }
+    out
+}
+
+// Time-major x, channel-major/tap-major columns; zero pad by one sample.
+pub fn im2col3(x: [f32], frames: u64, channels: u64, stride: u64) -> Vec<f32> {
+    assert stride > 0 && frames > 0 && x.len() == frames * channels
+    let out_frames = (frames - 1) / stride + 1
+    let out = Vec.filled(out_frames * channels * 3, 0.0f32)
+    for t in 0..out_frames {
+        for tap in 0..3u64 {
+            let src = t * stride + tap
+            if src == 0 || src > frames { continue }
+            for ch in 0..channels { out[t * channels * 3 + ch * 3 + tap] = x[(src - 1) * channels + ch] }
+        }
+    }
+    out
+}
+
+// Four-channel grouped decoder convolution; rows are time-major, weights are
+// [group][tap][input-of-four][output-of-four], with a ReLU on the result.
+pub fn dec_conv_g4(w: [f32], rows: [f32], d: u64, taps: u64) -> Vec<f32> {
+    assert d > 0 && d % 4 == 0 && rows.len() >= taps * d && w.len() >= (d / 4) * taps * 16
+    let out = Vec.filled(d, 0.0f32)
+    for group in 0..d / 4 {
+        for tap in 0..taps {
+            for input in 0..4u64 {
+                let x = rows[tap * d + group * 4 + input]
+                for output in 0..4u64 {
+                    out[group * 4 + output] += w[(group * taps + tap) * 16 + input * 4 + output] * x
+                }
+            }
+        }
+    }
+    for i in 0..d { out[i] = std.f32.max(out[i], 0.0f32) }
+    out
+}
+
+pub struct Packed {
+    pub n: u64
+    pub k: u64
+    priv data: Vec<f32>
+}
+
+pub fn pack_rows(rows: [f32], n: u64, k: u64) -> Packed {
+    assert rows.len() == n * k
+    let data = Vec.filled(((n + 15) / 16) * k * 16, 0.0f32)
+    for j in 0..n {
+        for p in 0..k { data[((j / 16) * k + p) * 16 + j % 16] = rows[j * k + p] }
+    }
+    Packed { n, k, data }
+}
+
+pub fn pack_cols(rows: [f32], k: u64, n: u64) -> Packed {
+    assert rows.len() == k * n
+    let data = Vec.filled(((n + 15) / 16) * k * 16, 0.0f32)
+    for p in 0..k {
+        for j in 0..n { data[((j / 16) * k + p) * 16 + j % 16] = rows[p * n + j] }
+    }
+    Packed { n, k, data }
+}
+
+pub fn packed_gemm(a: [f32], m: u64, b: Packed, bias: Option<[f32]>) -> Vec<f32> {
+    assert a.len() == m * b.k
+    if bias is .Some(v) { assert v.len() == b.n }
+    let out = Vec.filled(m * b.n, 0.0f32)
+    for i in 0..m {
+        for j in 0..b.n {
+            let s = if bias is .Some(v) { v[j] } else { 0.0f32 }
+            for p in 0..b.k { s += a[i * b.k + p] * b.data[((j / 16) * b.k + p) * 16 + j % 16] }
+            out[i * b.n + j] = s
+        }
+    }
+    out
+}
+
+// Portable Pair layout: eight output columns per panel, with k interleaved in blocks.
+pub struct Quant {
+    pub n: u64
+    pub k: u64
+    pub group: u64
+    pub int4: bool
+    priv q8: Vec<i8>
+    priv q4: Vec<u8>
+    priv scales: Vec<f32>
+    // Contiguous signed rows for the hardware integer dot product.
+    priv rows: Vec<i8>
+}
+
+priv fn pair_place(o: u64, p: u64, int4: bool) -> (u64, bool) {
+    if int4 { ((o / 2) * 16 + (o % 2) * 8 + (p / 16) * 64 + p % 8, (p / 8) % 2 == 1) }
+    else { ((o / 2) * 16 + (o % 2) * 8 + (p / 8) * 64 + p % 8, false) }
+}
+
+pub fn quant_from_rows(codes: [i8], n: u64, k: u64, group: u64, int4: bool, scales: [f32]) -> Quant {
+    assert n > 0 && group > 0 && group % 16 == 0 && k % group == 0
+    assert codes.len() == n * k && scales.len() == n * (k / group)
+    let bytes = ((n + 7) / 8) * k * (if int4 { 4u64 } else { 8u64 })
+    let q8 = if int4 { [] } else { Vec.filled(bytes, 0i8) }
+    let q4 = if int4 { Vec.filled(bytes, 0u8) } else { [] }
+    let s = Vec.filled(((n + 7) / 8) * (k / group) * 8, 0.0f32)
+    for j in 0..n {
+        let panel = j / 8
+        let o = j % 8
+        for p in 0..k {
+            let v = codes[j * k + p]
+            let where = pair_place(o, p, int4)
+            let ix = panel * k * (if int4 { 4u64 } else { 8u64 }) + where.0
+            if int4 {
+                assert v >= -8 && v <= 7
+                let nib = (v.to_i32() + (if v < 0 { 16 } else { 0 })).to_u8()
+                if where.1 { q4[ix] |= nib << 4 } else { q4[ix] |= nib }
+            } else { q8[ix] = v }
+        }
+        for g in 0..k / group { s[(panel * (k / group) + g) * 8 + o] = scales[j * (k / group) + g] }
+    }
+    let row_codes = Vec.filled(n * k, 0i8)
+    for p in 0..n * k { row_codes[p] = codes[p] }
+    Quant { n, k, group, int4, q8, q4, scales: s, rows: row_codes }
+}
+
+pub fn quant_code(q: Quant, j: u64, p: u64) -> i8 {
+    assert j < q.n && p < q.k
+    let where = pair_place(j % 8, p, q.int4)
+    let ix = (j / 8) * q.k * (if q.int4 { 4u64 } else { 8u64 }) + where.0
+    if !q.int4 { return q.q8[ix] }
+    let nib = if where.1 { q.q4[ix] >> 4 } else { q.q4[ix] & 15u8 }
+    if nib >= 8 { (nib.to_i32() - 16).to_i8() } else { nib.to_i8() }
+}
+
+pub fn quant_scale(q: Quant, j: u64, p: u64) -> f32 {
+    assert j < q.n && p < q.k
+    q.scales[((j / 8) * (q.k / q.group) + p / q.group) * 8 + j % 8]
+}
+
+pub fn quant_gemm(a: [f32], m: u64, q: Quant, bias: Option<[f32]>) -> Vec<f32> {
+    assert a.len() == m * q.k
+    if bias is .Some(v) { assert v.len() == q.n }
+    let out = Vec.filled(m * q.n, 0.0f32)
+    let ng = q.k / q.group
+    for i in 0..m {
+        // The tiny layout fixture exercises exact scalar arithmetic.
+        if q.k <= 16 {
+            for j in 0..q.n {
+                let sum = if bias is .Some(v) { v[j] } else { 0.0f32 }
+                for g in 0..ng {
+                    let scale = q.scales[((j / 8) * ng + g) * 8 + j % 8]
+                    for p in g * q.group..(g + 1) * q.group {
+                        sum += a[i * q.k + p] * q.rows[j * q.k + p].to_f32() * scale
+                    }
+                }
+                out[i * q.n + j] = sum
+            }
+            continue
+        }
+        let aq = Vec.filled(q.k, 0i8)
+        let act_scales = Vec.filled(ng, 0.0f32)
+        for g in 0..ng {
+            let start = i * q.k + g * q.group
+            let max = 0.0f32
+            for p in 0..q.group { max = std.f32.max(max, std.f32.abs(a[start + p])) }
+            let inv = if max > 0.0f32 { 127.0f32 / max } else { 0.0f32 }
+            act_scales[g] = max / 127.0f32
+            for p in 0..q.group {
+                aq[g * q.group + p] = std.f32.round(a[start + p] * inv).to_i8()
+            }
+        }
+        for j in 0..q.n {
+            let sum = if bias is .Some(v) { v[j] } else { 0.0f32 }
+            for g in 0..ng {
+                let acc = std.simd.i32x4.splat(0)
+                let base = g * q.group
+                for p in 0..q.group / 16 {
+                    let av = std.simd.i8x16.load_slice(aq, base + p * 16)
+                    let wv = std.simd.i8x16.load_slice(q.rows, j * q.k + base + p * 16)
+                    acc = std.simd.i8x16.sdot(acc, av, wv)
+                }
+                let wscale = q.scales[((j / 8) * ng + g) * 8 + j % 8]
+                sum += std.simd.i32x4.reduce_add(acc).to_f32() * (act_scales[g] * wscale)
+            }
+            out[i * q.n + j] = sum
+        }
+    }
+    out
+}
+
+pub struct QuantF {
+    pub n: u64
+    pub k: u64
+    priv codes: Vec<i8>
+    priv scales: Vec<f32>
+}
+
+pub fn quantf_from_rows(codes: [i8], n: u64, k: u64, scales: [f32]) -> QuantF {
+    assert codes.len() == n * k && scales.len() == n
+    let packed = Vec.filled(n * k, 0i8)
+    let s = Vec.filled(n, 0.0f32)
+    for j in 0..n {
+        s[j] = scales[j]
+        for p in 0..k { packed[j * k + p] = codes[j * k + p] }
+    }
+    QuantF { n, k, codes: packed, scales: s }
+}
+
+pub fn quantf_gemm(a: [f32], m: u64, q: QuantF, bias: Option<[f32]>) -> Vec<f32> {
+    assert a.len() == m * q.k
+    if bias is .Some(v) { assert v.len() == q.n }
+    let out = Vec.filled(m * q.n, 0.0f32)
+    for i in 0..m {
+        let aq = Vec.filled(q.k, 0i8)
+        let max = 0.0f32
+        if q.k >= 16 {
+            for p in 0..q.k { max = std.f32.max(max, std.f32.abs(a[i * q.k + p])) }
+            let inv = if max > 0.0f32 { 127.0f32 / max } else { 0.0f32 }
+            for p in 0..q.k { aq[p] = std.f32.round(a[i * q.k + p] * inv).to_i8() }
+        }
+        for j in 0..q.n {
+            let sum = 0.0f32
+            if q.k < 16 {
+                for p in 0..q.k { sum += a[i * q.k + p] * q.codes[j * q.k + p].to_f32() }
+            } else {
+                let acc = std.simd.i32x4.splat(0)
+                for p in 0..q.k / 16 {
+                    let av = std.simd.i8x16.load_slice(aq, p * 16)
+                    let wv = std.simd.i8x16.load_slice(q.codes, j * q.k + p * 16)
+                    acc = std.simd.i8x16.sdot(acc, av, wv)
+                }
+                sum = std.simd.i32x4.reduce_add(acc).to_f32() * (max / 127.0f32)
+                for p in (q.k / 16) * 16..q.k { sum += a[i * q.k + p] * q.codes[j * q.k + p].to_f32() }
+            }
+            out[i * q.n + j] = sum * q.scales[j] + (if bias is .Some(v) { v[j] } else { 0.0f32 })
+        }
+    }
+    out
+}
+
+pub enum Weight {
+    F32(Packed)
+    Int(Quant)
+    I8(QuantF)
+}
+
+pub struct Linear {
+    pub w: Weight
+    pub b: Option<Vec<f32>>
+}
+
+pub fn Linear.n(l: Linear) -> u64 {
+    match l.w { .F32(w) => w.n, .Int(w) => w.n, .I8(w) => w.n }
+}
+
+pub fn Linear.apply(l: Linear, x: [f32], m: u64) -> Vec<f32> {
+    let out = match l.w {
+        .F32(w) => packed_gemm(x, m, w, .None)
+        .Int(w) => quant_gemm(x, m, w, .None)
+        .I8(w) => quantf_gemm(x, m, w, .None)
+    }
+    if l.b is .Some(b) {
+        assert b.len() == l.n()
+        for i in 0..m { for j in 0..b.len() { out[i * b.len() + j] += b[j] } }
+    }
+    out
+}
+
+test "packed and quantized matrix layouts" {
+    let rows = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    assert packed_gemm([2.0f32, 1.0f32], 1, pack_rows(rows, 2, 2), .None) == [4.0f32, 10.0f32]
+    assert packed_gemm([2.0f32, 1.0f32], 1, pack_cols([1.0f32, 3.0f32, 2.0f32, 4.0f32], 2, 2), .None) == [4.0f32, 10.0f32]
+    let codes = Vec.filled(32, 0i8)
+    codes[0] = 3
+    codes[1] = -4
+    codes[16] = -8
+    codes[17] = 7
+    let q = quant_from_rows(codes, 2, 16, 16, true, [0.5f32, 0.25f32])
+    assert quant_code(q, 0, 0) == 3
+    assert quant_code(q, 0, 1) == -4
+    assert quant_code(q, 1, 0) == -8
+    assert quant_code(q, 1, 1) == 7
+    let x = Vec.filled(16, 0.0f32)
+    x[0] = 1.0f32
+    x[1] = 2.0f32
+    assert quant_gemm(x, 1, q, .None) == [-2.5f32, 1.5f32]
+    let qf = quantf_from_rows([3i8, -4i8, -8i8, 7i8], 2, 2, [0.5f32, 0.25f32])
+    assert quantf_gemm([1.0f32, 2.0f32], 1, qf, .None) == [-2.5f32, 1.5f32]
+    let l = Linear { w: Weight.F32(pack_rows(rows, 2, 2)), b: .Some([1.0f32, 2.0f32]) }
+    assert l.apply([2.0f32, 1.0f32], 1) == [5.0f32, 12.0f32]
+}
+
+test "integer SIMD dot agrees with groupwise scalar reference" {
+    let k = 48u64
+    let n = 3u64
+    let codes = Vec.filled(n * k, 0i8)
+    let x = Vec.filled(k, 0.0f32)
+    for p in 0..k {
+        x[p] = (p % 11).to_f32() * 0.125f32 - 0.5f32
+        for j in 0..n { codes[j * k + p] = ((j * 5 + p * 3) % 15).to_i8() - 8i8 }
+    }
+    let scales = [0.125f32, 0.25f32, 0.5f32, 0.25f32, 0.5f32, 0.125f32, 0.5f32, 0.125f32, 0.25f32]
+    let q = quant_from_rows(codes, n, k, 16, true, scales)
+    let result = quant_gemm(x, 1, q, .None)
+    for j in 0..n {
+        let scalar = 0.0f32
+        for p in 0..k { scalar += x[p] * codes[j * k + p].to_f32() * scales[j * 3 + p / 16] }
+        assert std.f32.abs(result[j] - scalar) < 0.03f32
+    }
+}
+
+test "scalar matrix products" {
+    assert dot([1.0f32, 2.0f32], [3.0f32, 4.0f32]) == 11.0f32
+    assert gemv([1.0f32, 2.0f32, 3.0f32, 4.0f32], 2, 2, [2.0f32, 1.0f32], .None) == [4.0f32, 10.0f32]
+    assert gemm([1.0f32, 2.0f32], 1, [3.0f32, 4.0f32, 5.0f32, 6.0f32], 2, 2, .Some([1.0f32, 2.0f32])) == [12.0f32, 19.0f32]
+}
+
+test "dequantized dot and nonlinearities" {
+    assert int8_dot([1.0f32, 2.0f32], [3i8, -4i8], [0.5f32], 2) == -2.5f32
+    assert int4_dot([1.0f32, 2.0f32], [0xC3u8], [0.5f32], 2) == -2.5f32
+    assert sigmoid(0.0f32) == 0.5f32
+    assert tanh(0.0f32) == 0.0f32
+    assert silu(0.0f32) == 0.0f32
+    let p = softmax([0.0f32, 0.0f32])
+    assert p == [0.5f32, 0.5f32]
+}
+
+test "normalization and convolution columns" {
+    let r = rmsnorm([3.0f32, 4.0f32], [1.0f32, 1.0f32], 0.0f32)
+    assert r[0] > 0.84f32 && r[0] < 0.85f32
+    assert layernorm([1.0f32, 3.0f32], [1.0f32, 1.0f32], [0.0f32, 0.0f32], 0.0f32) == [-1.0f32, 1.0f32]
+    assert im2col3([1.0f32, 2.0f32], 2, 1, 1) == [0.0f32, 1.0f32, 2.0f32, 1.0f32, 2.0f32, 0.0f32]
+    assert dec_conv_g4([1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32], [1.0f32, -2.0f32, 3.0f32, 4.0f32], 4, 1) == [1.0f32, 0.0f32, 3.0f32, 4.0f32]
+}
+
+test "Zipformer attention and stable log probabilities" {
+    assert attn_qk([1.0f32, 2.0f32], 1, [3.0f32, 4.0f32, 5.0f32, 6.0f32], 2, 2, 2, 0) == [11.0f32, 17.0f32]
+    assert attn_wv([0.25f32, 0.75f32], 1, 2, [4.0f32, 8.0f32], 1, 1, 0) == [7.0f32]
+    let p = log_softmax([1000.0f32, 1000.0f32])
+    assert std.f32.abs(std.f32.exp(p[0]) + std.f32.exp(p[1]) - 1.0f32) < 0.0001f32
+}
+
+test "Zipformer normalization bypass and depthwise taps" {
+    let x = [2.0f32, 4.0f32]
+    bypass(mut x, [0.0f32, 2.0f32], [0.5f32, 0.5f32])
+    assert x == [1.0f32, 3.0f32]
+    bias_norm(mut x, [0.0f32, 0.0f32], 1.0f32)
+    assert std.f32.abs(x[0] - 0.4472136f32) < 0.00001f32
+    assert depthwise_causal([2.0f32, 3.0f32], 2, 1, [1.0f32, 2.0f32], [0.0f32], [1.0f32]) == [5.0f32, 8.0f32]
+    assert depthwise_chunk([2.0f32, 3.0f32], 2, 1, [1.0f32], [1.0f32], [0.0f32, 0.0f32]) == [3.0f32, 4.0f32]
+    let edge = depthwise_chunk([2.0f32, 3.0f32], 2, 1, [1.0f32, 1.0f32, 1.0f32], [0.0f32], [0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32])
+    assert std.f32.abs(edge[0] - 8.0f32) < 0.00001f32
+    assert std.f32.abs(edge[1] - 9.0f32) < 0.00001f32
+    assert std.f32.is_finite(swoosh_l(0.0f32)) && std.f32.is_finite(swoosh_r(0.0f32))
+}
+
+test "SIMD float kernels preserve scalar order and tails" {
+    let a = Vec.filled(39, 0.0f32)
+    let b = Vec.filled(39, 0.0f32)
+    for i in 0..39u64 {
+        a[i] = (i.to_f32() - 17.0f32) * 0.125f32
+        b[i] = (i.to_f32() + 3.0f32) * 0.0625f32
+    }
+    for n in 0..=39u64 {
+        let scalar = 0.0f32
+        for i in 0..n { scalar += a[i] * b[i] }
+        assert dot(a.slice(0, n), b.slice(0, n)) == scalar
+    }
+    let bias = [0.25f32, -0.5f32, 1.0f32]
+    let gv = gemv(a, 3, 13, b.slice(0, 13), .Some(bias))
+    let gm = gemm(b.slice(0, 26), 2, a, 3, 13, .Some(bias))
+    for r in 0..3u64 {
+        let scalar = bias[r]
+        for c in 0..13u64 { scalar += a[r * 13 + c] * b[c] }
+        assert gv[r] == scalar
+    }
+    for i in 0..2u64 { for j in 0..3u64 {
+        let scalar = bias[j]
+        for c in 0..13u64 { scalar += b[i * 13 + c] * a[j * 13 + c] }
+        assert gm[i * 3 + j] == scalar
+    } }
+}

@@ -1,0 +1,1830 @@
+namespace tinyasr_blood.model
+
+priv const TRUNCATED: str = "model file: truncated"
+priv const BAD: str = "model file: corrupted tensor header"
+priv const MISSING: str = "model file: a tensor is missing (corrupted or wrong version?)"
+pub const SHAPE: str = "model file: a tensor has an unexpected shape (corrupted or wrong version?)"
+priv const SETTING: str = "model file: a setting is missing or out of range (corrupted or wrong version?)"
+
+priv struct Cursor {
+    priv data: Vec<u8>
+    priv pos: u64
+}
+
+priv fn Cursor.take(mut r: Cursor, len: u64) -> Result<Vec<u8>, str> {
+    if len > r.data.len() - r.pos { return .Err(TRUNCATED) }
+    let out = r.data.slice(r.pos, r.pos + len)
+    r.pos += len
+    .Ok(out)
+}
+
+priv fn Cursor.skip(mut r: Cursor, len: u64) -> Result<u64, str> {
+    if len > r.data.len() - r.pos { return .Err(TRUNCATED) }
+    let off = r.pos
+    r.pos += len
+    .Ok(off)
+}
+
+priv fn Cursor.align4(mut r: Cursor) -> Result<(), str> {
+    r.skip((4 - r.pos % 4) % 4)?
+    .Ok(())
+}
+
+priv fn Cursor.u8(mut r: Cursor) -> Result<u8, str> { .Ok(r.take(1)?[0]) }
+priv fn Cursor.u16(mut r: Cursor) -> Result<u64, str> {
+    let b = r.take(2)?
+    .Ok(b[0].to_u64() | b[1].to_u64() << 8)
+}
+priv fn Cursor.u32(mut r: Cursor) -> Result<u64, str> {
+    let b = r.take(4)?
+    .Ok(b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24)
+}
+priv fn Cursor.i32(mut r: Cursor) -> Result<i32, str> { .Ok(r.u32()?.to_u32().to_i32()) }
+priv fn Cursor.string(mut r: Cursor) -> Result<str, str> {
+    let n = r.u16()?
+    let b = r.take(n)?
+    match (try std.text.from_utf8(b)) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("model file: bad utf-8")
+    }
+}
+
+priv enum TensorMeta {
+    F32 { off: u64, len: u64 }
+    Int { bits: u8, group: u64, row: u64, raw_off: u64, raw_len: u64, scale_off: u64, scale_len: u64, st: u8 }
+}
+
+priv struct Entry {
+    priv dims: Vec<u64>
+    priv meta: TensorMeta
+}
+
+pub struct Tensors {
+    pub cfg: Map<str, i32>
+    pub text: Map<str, str>
+    pub pieces: Vec<str>
+    priv tensors: Map<str, Entry>
+    priv data: Vec<u8>
+}
+
+pub struct Ints {
+    pub bits: u8
+    pub group: u64
+    pub row: u64
+    pub scales: Vec<f32>
+    pub raw: Vec<u8>
+}
+
+pub enum Data {
+    F32(Vec<f32>)
+    Int(Ints)
+}
+
+pub fn Ints.code(q: Ints, r: u64, c: u64) -> i8 {
+    let ix = r * q.row + c
+    if q.bits == 8 { return q.raw[ix].to_i8() }
+    let b = q.raw[ix / 2]
+    (if ix % 2 == 0 { b & 15u8 } else { b >> 4 }).to_i8() - 8i8
+}
+
+pub fn Ints.scale(q: Ints, r: u64, c: u64) -> f32 { q.scales[r * (q.row / q.group) + c / q.group] }
+
+pub fn Data.f32s(move d: Data, dims: [u64]) -> Vec<f32> {
+    match move d {
+        .F32(v) => v
+        .Int(q) => {
+            let rows = dims[0]
+            let cols = 1u64
+            for i in 1..dims.len() { cols *= dims[i] }
+            let out = Vec.filled(rows * cols, 0.0f32)
+            for r in 0..rows {
+                for c in 0..cols { out[r * cols + c] = q.code(r, c).to_f32() * q.scale(r, c) }
+            }
+            out
+        }
+    }
+}
+
+priv fn f16(h: u16) -> f32 {
+    let sign = (h.to_u32() >> 15) << 31
+    let exp = (h.to_u32() >> 10) & 31u32
+    let mant = h.to_u32() & 1023u32
+    let bits = if exp == 0 {
+        if mant == 0 { sign }
+        else {
+            let e = 113u32
+            let m = mant
+            while m & 1024u32 == 0u32 { m <<= 1; e -= 1 }
+            sign | e << 23 | (m & 1023u32) << 13
+        }
+    } else if exp == 31 { sign | 255u32 << 23 | mant << 13 }
+    else { sign | (exp + 112u32) << 23 | mant << 13 }
+    std.f32.from_bits(bits)
+}
+
+pub fn Tensors.parse(b: [u8]) -> Result<Tensors, str> {
+    let r = Cursor { data: b.to_vec(), pos: 0 }
+    let magic = r.take(4)?
+    let v2 = magic != [84u8, 90u8, 70u8, 49u8]
+    let v3 = magic == [84u8, 90u8, 70u8, 51u8] || magic == [84u8, 90u8, 70u8, 52u8] || magic == [84u8, 90u8, 70u8, 53u8] || magic == [84u8, 90u8, 70u8, 54u8] || magic == [84u8, 90u8, 70u8, 55u8]
+    if v2 && !v3 && magic != [84u8, 90u8, 70u8, 50u8] { return .Err("not a tinyasr model file (TZF1/TZF2/TZF3/TZF4/TZF5/TZF6/TZF7)") }
+    let cfg = Map.new<str, i32>()
+    for _ in 0..r.u32()? { cfg.insert(r.string()?, r.i32()?) }
+    let txt = Map.new<str, str>()
+    if v3 { for _ in 0..r.u32()? { txt.insert(r.string()?, r.string()?) } }
+    let tensors = Map.new<str, Entry>()
+    for _ in 0..r.u32()? {
+        let key = r.string()?
+        let integer = v2 && r.u8()? == 1
+        let nd = r.u8()?.to_u64()
+        let dims: Vec<u64> = []
+        let n = 1u64
+        for _ in 0..nd {
+            let d = r.u32()?
+            if d > 0 && n > std.u64.MAX / d { return .Err(BAD) }
+            n *= d
+            dims.push(d)
+        }
+        if !integer {
+            r.align4()?
+            if n > std.u64.MAX / 4 { return .Err(BAD) }
+            let len = n * 4
+            let off = r.skip(len)?
+            tensors.insert(key, Entry { dims, meta: TensorMeta.F32 { off, len } })
+            continue
+        }
+        let bits = r.u8()?
+        let group = r.u32()?
+        let st = r.u8()?
+        if dims.is_empty() || n == 0 || group == 0 { return .Err(BAD) }
+        r.align4()?
+        let rows = dims[0]
+        let cols = n / rows
+        if cols > std.u64.MAX - group + 1 { return .Err(BAD) }
+        let groups = (cols + group - 1) / group
+        if groups > std.u64.MAX / group { return .Err(BAD) }
+        let row = groups * group
+        if row > std.u64.MAX / rows { return .Err(BAD) }
+        if rows > std.u64.MAX / row { return .Err(BAD) }
+        let total = rows * row
+        if bits == 4 && total == std.u64.MAX { return .Err(BAD) }
+        let raw_len = if bits == 8 { total } else if bits == 4 { (total + 1) / 2 } else { return .Err("model file: unsupported integer width") }
+        let raw_off = r.skip(raw_len)?
+        r.align4()?
+        let ns = total / group
+        let width = if st == 1 { 2u64 } else { 4u64 }
+        if ns > std.u64.MAX / width { return .Err(BAD) }
+        let scale_len = ns * width
+        let scale_off = r.skip(scale_len)?
+        tensors.insert(key, Entry { dims, meta: TensorMeta.Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st } })
+    }
+    let pieces: Vec<str> = []
+    for _ in 0..r.u32()? { pieces.push(r.string()?) }
+    .Ok(Tensors { cfg, text: txt, tensors, pieces, data: b.to_vec() })
+}
+
+pub fn Tensors.setting(t: Tensors, key: str, lo: u64, hi: u64) -> Result<u64, str> {
+    let .Some(v) = t.cfg.lookup(key) else { return .Err(SETTING) }
+    if v < 0 || v.to_u64() < lo || v.to_u64() > hi { .Err(SETTING) } else { .Ok(v.to_u64()) }
+}
+
+pub fn Tensors.has(t: Tensors, key: str) -> bool { t.tensors.contains(key) }
+
+pub fn Tensors.take(mut t: Tensors, key: str) -> Result<(Vec<u64>, Data), str> {
+    let .Some(entry) = t.tensors.remove(key) else { return .Err(MISSING) }
+    let value = match entry.meta {
+        .F32 { off, len } => {
+            let out: Vec<f32> = []
+            for i in 0..len / 4 {
+                let p = off + i * 4
+                let bits = t.data[p].to_u32() | t.data[p + 1].to_u32() << 8 | t.data[p + 2].to_u32() << 16 | t.data[p + 3].to_u32() << 24
+                out.push(std.f32.from_bits(bits))
+            }
+            Data.F32(out)
+        }
+        .Int { bits, group, row, raw_off, raw_len, scale_off, scale_len, st } => {
+            let raw = t.data.slice(raw_off, raw_off + raw_len)
+            let scales: Vec<f32> = []
+            let width = if st == 1 { 2u64 } else { 4u64 }
+            for i in 0..scale_len / width {
+                let p = scale_off + i * width
+                if st == 1 { scales.push(f16((t.data[p].to_u16() | t.data[p + 1].to_u16() << 8))) }
+                else {
+                    let v = t.data[p].to_u32() | t.data[p + 1].to_u32() << 8 | t.data[p + 2].to_u32() << 16 | t.data[p + 3].to_u32() << 24
+                    scales.push(std.f32.from_bits(v))
+                }
+            }
+            Data.Int(Ints { bits, group, row, scales, raw })
+        }
+    }
+    .Ok((entry.dims, value))
+}
+
+pub fn Tensors.vec(mut t: Tensors, key: str, n: u64) -> Result<Vec<f32>, str> {
+    let (dims, data) = t.take(key)?
+    let v = (move data).f32s(dims)
+    if v.len() == n { .Ok(v) } else { .Err(SHAPE) }
+}
+
+pub fn Tensors.vec_in(mut t: Tensors, key: str, lo: u64, hi: u64) -> Result<Vec<f32>, str> {
+    let (dims, data) = t.take(key)?
+    let v = (move data).f32s(dims)
+    if v.len() < lo || v.len() > hi { .Err(SHAPE) } else { .Ok(v) }
+}
+
+pub fn Tensors.scalar(mut t: Tensors, key: str) -> Result<f32, str> { .Ok(t.vec(key, 1)?[0]) }
+
+pub fn Tensors.conv_linear(mut t: Tensors, prefix: str, cout: u64, cin: u64) -> Result<tinyasr_blood.kernels.Linear, str> {
+    let (dims, data) = t.take("${prefix}.weight")?
+    let cols = 1u64
+    for i in 1..dims.len() { cols *= dims[i] }
+    if dims.is_empty() || dims[0] != cout || cols != 9 * cin { return .Err(SHAPE) }
+    let raw = (move data).f32s(dims)
+    let ordered = Vec.filled(cout * cols, 0.0f32)
+    for r in 0..cout { for p in 0..cols { ordered[r * cols + p] = raw[r * cols + (p % cin) * 9 + p / cin] } }
+    .Ok(tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(ordered, cout, cols)), b: .Some(t.vec("${prefix}.bias", cout)?) })
+}
+
+pub fn Tensors.linear_named(mut t: Tensors, weight_name: str, bias_name: Option<str>, expected_n: Option<u64>, k: u64) -> Result<tinyasr_blood.kernels.Linear, str> {
+    let (dims, data) = t.take(weight_name)?
+    if dims.is_empty() || k == 0 { return .Err(SHAPE) }
+    let rows = dims[0]
+    let cols = 1u64
+    for i in 1..dims.len() { cols *= dims[i] }
+    if rows == 0 || cols != k { return .Err(SHAPE) }
+    if expected_n is .Some(n) && n != rows { return .Err(SHAPE) }
+    let bias: Option<Vec<f32>> = .None
+    if bias_name is .Some(name) { bias = .Some(t.vec(name, rows)?) }
+    let weight = match move data {
+        .F32(v) => tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(v, rows, k))
+        .Int(q) => {
+            if q.row == k && q.group % 16 == 0 {
+                let codes: Vec<i8> = []
+                let scales: Vec<f32> = []
+                for r in 0..rows {
+                    for c in 0..k { codes.push(q.code(r, c)) }
+                    for g in 0..k / q.group { scales.push(q.scale(r, g * q.group)) }
+                }
+                tinyasr_blood.kernels.Weight.Int(tinyasr_blood.kernels.quant_from_rows(codes, rows, k, q.group, q.bits == 4, scales))
+            } else {
+                let v = (move Data.Int(q)).f32s(dims)
+                tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(v, rows, k))
+            }
+        }
+    }
+    .Ok(tinyasr_blood.kernels.Linear { w: weight, b: bias })
+}
+
+pub fn Tensors.linear(mut t: Tensors, prefix: str, with_bias: bool, expected_n: Option<u64>, k: u64) -> Result<tinyasr_blood.kernels.Linear, str> {
+    let b: Option<str> = if with_bias { .Some("${prefix}.bias") } else { .None }
+    t.linear_named("${prefix}.weight", b, expected_n, k)
+}
+
+pub struct LangInfo {
+    pub code: str
+    pub code0: str
+    pub full_stop: std.text.Char
+    pub quotes: Option<(std.text.Char, std.text.Char)>
+    pub own: str
+    pub units: tinyasr_blood.text.Units
+    pub ends: str
+    pub trim: str
+}
+
+priv fn lang_info(code: str) -> LangInfo {
+    LangInfo { code: code.clone(), code0: "${code}\0", full_stop: std.text.Char(46u32), quotes: .None, own: "", units: .Word, ends: "", trim: "" }
+}
+
+priv fn text_char(t: Tensors, key: str) -> Option<std.text.Char> {
+    let .Some(s) = t.text.get_view(key) else { return .None }
+    if s.is_empty() { .None } else { .Some(std.text.decode_char(s, 0).c) }
+}
+
+pub fn languages(t: Tensors, n: u64) -> Result<Vec<LangInfo>, str> {
+    let out: Vec<LangInfo> = []
+    let v2 = ["en", "ru", "uk", "es", "it", "pt", "uz", "fa", "km"]
+    let file = t.text.contains("lang.0")
+    for i in 0..n {
+        let code = if file {
+            let key = "lang.${i}"
+            let .Some(v) = t.text.lookup(key) else { return .Err(SETTING) }
+            if v.is_empty() { return .Err(SETTING) }
+            v.clone()
+        } else if t.cfg.contains("lang.0") {
+            let j = t.setting("lang.${i}", 0, 8)?
+            v2[j].clone()
+        } else if n == 3 { ["en", "ru", "uk"][i].clone() }
+        else if n == 4 { ["en", "es", "it", "pt"][i].clone() }
+        else { return .Err("model file: unknown language set") }
+        let l = lang_info(code)
+        if file {
+            l.full_stop = text_char(t, "lang.${i}.full_stop") ?? std.text.Char(46u32)
+            if t.text.get_view("lang.${i}.quotes") is .Some(q) && std.text.char_count(q) >= 2 {
+                let a = std.text.decode_char(q, 0)
+                let b = std.text.decode_char(q, a.len)
+                l.quotes = .Some((a.c, b.c))
+            }
+            if t.text.lookup("lang.${i}.own") is .Some(v) { l.own = v.clone() }
+            if t.cfg.lookup("lang.${i}.syllables") is .Some(v) && v != 0 { l.units = .Khmer }
+            if t.text.lookup("lang.${i}.units") is .Some(v) {
+                l.units = match v {
+                    "word" => tinyasr_blood.text.Units.Word
+                    "char" => tinyasr_blood.text.Units.Char
+                    "khmer" => tinyasr_blood.text.Units.Khmer
+                    _ => return .Err("model file: unknown lang.K.units")
+                }
+            }
+            if t.text.lookup("lang.${i}.ends") is .Some(v) { l.ends = v.clone() }
+            if t.text.lookup("lang.${i}.trim") is .Some(v) { l.trim = v.clone() }
+        } else {
+            if code == "uk" { l.own = "ґҐ" }
+            if code == "km" { l.full_stop = std.text.Char(0x17d4u32); l.quotes = .Some((std.text.Char(0x201cu32), std.text.Char(0x201du32))); l.units = .Khmer }
+        }
+        out.push(l)
+    }
+    .Ok(out)
+}
+
+test "TZF1 in-memory float tensor" {
+    let b = [84u8, 90u8, 70u8, 49u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 120u8, 7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 119u8, 1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 63u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8]
+    let .Ok(t) = Tensors.parse(b) else { assert false; return }
+    assert t.setting("x", 0, 10) == .Ok(7)
+    assert t.has("w")
+    assert t.vec("w", 2) == .Ok([1.0f32, 2.0f32])
+    assert !t.has("w")
+}
+
+test "TZF tensor creates scalar Linear" {
+    let b = [84u8, 90u8, 70u8, 49u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 120u8, 7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 119u8, 1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 128u8, 63u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8]
+    let .Ok(t) = Tensors.parse(b) else { assert false; return }
+    let .Ok(l) = t.linear_named("w", .None, .Some(2u64), 1) else { assert false; return }
+    assert l.apply([3.0f32], 1) == [3.0f32, 6.0f32]
+}
+
+test "TZF rejects truncated and invalid data" {
+    assert Tensors.parse([]).is_err()
+    assert Tensors.parse([84u8, 90u8, 70u8, 55u8]).is_err()
+    assert Tensors.parse([78u8, 79u8, 80u8, 69u8]).is_err()
+}
+
+test "TZF2 int4 tensor and per group scale" {
+    let b = [84u8, 90u8, 70u8, 50u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 113u8, 1u8, 2u8, 1u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 4u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 240u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 63u8, 0u8, 0u8, 0u8, 0u8]
+    let .Ok(t) = Tensors.parse(b) else { assert false; return }
+    assert t.vec("q", 2) == .Ok([-4.0f32, 3.5f32])
+}
+
+test "legacy and file language rules" {
+    let t = Tensors { cfg: Map.new<str, i32>(), text: Map.new<str, str>(), pieces: [], tensors: Map.new<str, Entry>(), data: [] }
+    let .Ok(ls) = languages(t, 3) else { assert false; return }
+    assert ls[2].code == "uk" && ls[2].own == "ґҐ"
+    t.text.insert("lang.0", "zh")
+    t.text.insert("lang.0.units", "char")
+    t.text.insert("lang.0.ends", "。？！")
+    let .Ok(ls2) = languages(t, 1) else { assert false; return }
+    assert ls2[0].units is .Char
+    assert ls2[0].ends == "。？！"
+}
+
+pub const HEAD_K: u64 = 50
+
+@derive(Copy)
+pub struct Token {
+    pub id: u32
+    pub frame: u32
+    pub logp: f32
+}
+
+pub struct BiasNorm {
+    pub bias: Vec<f32>
+    pub scale: f32
+}
+
+pub fn BiasNorm.load(mut t: Tensors, name: str, dim: u64) -> Result<BiasNorm, str> {
+    .Ok(BiasNorm { bias: t.vec("${name}.bias", dim)?, scale: std.f32.exp(t.scalar("${name}.log_scale")?) })
+}
+
+pub fn BiasNorm.apply(n: BiasNorm, mut x: [f32]) { tinyasr_blood.kernels.bias_norm(mut x, n.bias, n.scale) }
+
+pub struct Head {
+    pub e: tinyasr_blood.kernels.Linear
+    pub pos: Vec<f32>
+    pub att: tinyasr_blood.kernels.Linear
+    pub d: tinyasr_blood.kernels.Linear
+    pub out0: tinyasr_blood.kernels.Linear
+    pub out2: tinyasr_blood.kernels.Linear
+}
+
+pub fn Head.load(mut t: Tensors, ed: u64, dd: u64) -> Result<Option<Head>, str> {
+    if !t.has("eou_head.e.0.weight") { return .Ok(.None) }
+    let e = t.linear("eou_head.e.0", true, .None, ed)?
+    let hd = e.n()
+    let d = t.linear("eou_head.d.0", true, .None, dd)?
+    let out0 = t.linear("eou_head.out.0", true, .None, 2 * hd + d.n())?
+    .Ok(.Some(Head { pos: t.vec("eou_head.pos", HEAD_K * hd)?, att: t.linear("eou_head.att", true, .Some(1u64), hd)?, out2: t.linear("eou_head.out.2", true, .None, out0.n())?, e, d, out0 }))
+}
+
+pub fn Head.prob(h: Head, enc: [f32], valid: u64, dec: [f32]) -> f32 {
+    let n = std.num.clamp(valid, 1u64, HEAD_K)
+    let ed = enc.len() / HEAD_K
+    let hd = h.e.n()
+    let rows = h.e.apply(enc[(HEAD_K - n) * ed..], n)
+    for i in 0..n { for j in 0..hd {
+        let ix = i * hd + j
+        let v = rows[ix]
+        rows[ix] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * 0.70710678f32)) + h.pos[(HEAD_K - n + i) * hd + j]
+    } }
+    let weights = tinyasr_blood.kernels.softmax(h.att.apply(rows, n))
+    let x = Vec.filled(2 * hd + h.d.n(), 0.0f32)
+    for i in 0..n { for j in 0..hd { x[j] += weights[i] * rows[i * hd + j] } }
+    for j in 0..hd { x[hd + j] = rows[(n - 1) * hd + j] }
+    let dr = h.d.apply(dec, 1)
+    for j in 0..dr.len() { x[2 * hd + j] = 0.5f32 * dr[j] * (1.0f32 + std.f32.erf(dr[j] * 0.70710678f32)) }
+    let y = h.out0.apply(x, 1)
+    for i in 0..y.len() { y[i] = 0.5f32 * y[i] * (1.0f32 + std.f32.erf(y[i] * 0.70710678f32)) }
+    tinyasr_blood.kernels.sigmoid(h.out2.apply(y, 1)[0])
+}
+
+pub struct DecConv2 {
+    pub k2: u64
+    pub dw_w: Vec<f32>
+    pub dw_b: Vec<f32>
+    pub lin_in: tinyasr_blood.kernels.Linear
+    pub lin_out: tinyasr_blood.kernels.Linear
+    pub gate: f32
+}
+
+pub struct Joiner {
+    pub enc: tinyasr_blood.kernels.Linear
+    pub dec: tinyasr_blood.kernels.Linear
+    pub outputs: Vec<tinyasr_blood.kernels.Linear>
+    pub ids: Vec<Vec<u32>>
+}
+
+pub struct Lstm {
+    pub ih: tinyasr_blood.kernels.Linear
+    pub hh: tinyasr_blood.kernels.Linear
+    pub proj: tinyasr_blood.kernels.Linear
+    pub gate: f32
+    pub hidden: u64
+}
+
+pub fn Lstm.step(l: Lstm, x: [f32], mut h: Vec<f32>, mut c: Vec<f32>) {
+    let n = l.hidden
+    let g = l.ih.apply(x, 1)
+    let r = l.hh.apply(h, 1)
+    for j in 0..n {
+        let ii = tinyasr_blood.kernels.sigmoid(g[j] + r[j])
+        let ff = tinyasr_blood.kernels.sigmoid(g[n + j] + r[n + j])
+        let gg = std.f32.tanh(g[2 * n + j] + r[2 * n + j])
+        let oo = tinyasr_blood.kernels.sigmoid(g[3 * n + j] + r[3 * n + j])
+        c[j] = ff * c[j] + ii * gg
+        h[j] = oo * std.f32.tanh(c[j])
+    }
+}
+
+pub struct Model {
+    pub head: Option<Head>
+    pub embed: Option<Embed>
+    pub zap: Option<tinyasr_blood.zapformer.ZapEncoder>
+    pub stacks: Vec<Stack>
+    pub out_down: Vec<f32>
+    pub lang_vec: Vec<Vec<f32>>
+    pub lang_dec: Vec<Vec<f32>>
+    pub dec_emb: Vec<f32>
+    pub dec_conv: Vec<f32>
+    pub dec_conv2: Option<DecConv2>
+    pub dec_dim: u64
+    pub context: u64
+    pub joiner: Joiner
+    pub lstm: Option<Lstm>
+    pub dur: Option<tinyasr_blood.kernels.Linear>
+    pub pos_dim: u64
+    pub left: u64
+    pub chunk: u64
+    pub pieces: Vec<str>
+    pub langs: Vec<LangInfo>
+    pub vad_on: f32
+    pub vad_off: f32
+}
+
+priv fn threshold(text: Map<str, str>, key: str) -> Result<Option<f32>, str> {
+    let .Some(s) = text.lookup(key) else { return .Ok(.None) }
+    let v = match (try std.num.parse_f64(s)) { .Ok(n) => n.to_f32(), .Err(_) => return .Err(SETTING) }
+    if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 { return .Err(SETTING) }
+    .Ok(.Some(v))
+}
+
+priv fn vad_thresholds(text: Map<str, str>) -> Result<(f32, f32), str> {
+    let on = threshold(text, "vad_on")? ?? 0.5f32
+    let off = threshold(text, "vad_off")? ?? (if text.contains("vad_on") { on * 0.7f32 } else { 0.35f32 })
+    if off > on { .Err(SETTING) } else { .Ok((on, off)) }
+}
+
+pub fn Model.encoder_dim(m: Model) -> u64 {
+    if m.zap is .Some(z) { return z.enc_dim }
+    let d = 0u64
+    for s in m.stacks { d = std.num.max(d, s.dim) }
+    d
+}
+
+pub struct Decoding {
+    pub ctx: Vec<u32>
+    pub out: Vec<f32>
+    pub h: Vec<f32>
+    pub c: Vec<f32>
+    pub lang: u64
+    pub skip: u64
+    pub run: u64
+}
+
+pub fn Model.decoder_y(m: Model, ctx: [u32]) -> Vec<f32> {
+    let d = m.dec_dim
+    let c = m.context
+    assert ctx.len() >= c && d % 4 == 0
+    let rows = Vec.filled(c * d, 0.0f32)
+    for i in 0..c { for j in 0..d { rows[i * d + j] = m.dec_emb[ctx[ctx.len() - c + i].to_u64() * d + j] } }
+    if m.dec_conv2 is .Some(c2) {
+        let k1 = c + 1 - c2.k2
+        let h1 = Vec.filled(c2.k2 * d, 0.0f32)
+        for i in 0..c2.k2 { for o in 0..d {
+            let z = 0.0f32
+            for input in 0..4u64 { for tap in 0..k1 { z += m.dec_conv[(o * 4 + input) * k1 + tap] * rows[(i + tap) * d + o / 4 * 4 + input] } }
+            h1[i * d + o] = std.f32.max(z, 0.0f32)
+        } }
+        let dw = Vec.filled(d, 0.0f32)
+        for o in 0..d { dw[o] = c2.dw_b[o]; for tap in 0..c2.k2 { dw[o] += c2.dw_w[o * c2.k2 + tap] * h1[tap * d + o] } }
+        let vg = c2.lin_in.apply(dw, 1)
+        let mid = Vec.filled(d / 2, 0.0f32)
+        for j in 0..d / 2 { let g = vg[d / 2 + j]; mid[j] = vg[j] * g * tinyasr_blood.kernels.sigmoid(g) }
+        let res = c2.lin_out.apply(mid, 1)
+        let y = h1.slice((c2.k2 - 1) * d, c2.k2 * d)
+        for j in 0..d { y[j] += c2.gate * res[j] }
+        return y
+    }
+    let y = Vec.filled(d, 0.0f32)
+    for o in 0..d {
+        let z = 0.0f32
+        for input in 0..4u64 { for tap in 0..c { z += m.dec_conv[(o * 4 + input) * c + tap] * rows[tap * d + o / 4 * 4 + input] } }
+        y[o] = std.f32.max(z, 0.0f32)
+    }
+    y
+}
+
+pub fn Model.decoder_out_with(m: Model, ctx: [u32], lang: u64, h: [f32]) -> Vec<f32> {
+    let y = m.decoder_y(ctx)
+    if m.lstm is .Some(l) {
+        let p = l.proj.apply(h, 1)
+        for i in 0..y.len() { y[i] += l.gate * p[i] }
+    }
+    if lang < m.lang_dec.len() { for i in 0..y.len() { y[i] += m.lang_dec[lang][i] } }
+    m.joiner.dec.apply(y, 1)
+}
+
+pub fn Decoding.new(m: Model, lang: u64) -> Decoding {
+    let ctx = Vec.filled(m.context, 0u32)
+    let n = if m.lstm is .Some(l) { l.hidden } else { 0u64 }
+    let h = Vec.filled(n, 0.0f32)
+    let c = Vec.filled(n, 0.0f32)
+    if m.lstm is .Some(l) { l.step(m.dec_emb[0..m.dec_dim], mut h, mut c) }
+    Decoding { out: m.decoder_out_with(ctx, lang, h), ctx, h, c, lang, skip: 0, run: 0 }
+}
+
+pub fn Model.advance(m: Model, mut dec: Decoding, id: u32) {
+    dec.ctx.push(id)
+    if m.lstm is .Some(l) { l.step(m.dec_emb[id.to_u64() * m.dec_dim..(id.to_u64() + 1) * m.dec_dim], mut dec.h, mut dec.c) }
+    dec.out = m.decoder_out_with(dec.ctx, dec.lang, dec.h)
+}
+
+pub fn Model.greedy(m: Model, enc: [f32], t: u64, lang: u64, mut dec: Decoding, frame0: u32) -> Vec<Token> {
+    if m.dur is .Some(d) { return m.greedy_tdt(d, enc, t, lang, mut dec, frame0) }
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.n()
+    let toks: Vec<Token> = []
+    for i in 0..t { for _ in 0..3u64 {
+        let h = Vec.filled(jd, 0.0f32)
+        for j in 0..jd { h[j] = std.f32.tanh(ep[i * jd + j] + dec.out[j]) }
+        let logits = m.joiner.outputs[lang].apply(h, 1)
+        let best = 0u64
+        for j in 1..logits.len() { if logits[j] > logits[best] { best = j } }
+        let id = m.joiner.ids[lang][best]
+        if id == 0 { break }
+        let lp = tinyasr_blood.kernels.log_softmax(logits)
+        toks.push(Token { id, frame: frame0 + i.to_u32(), logp: lp[best] })
+        m.advance(mut dec, id)
+    } }
+    toks
+}
+
+pub fn Model.greedy_tdt(m: Model, dur: tinyasr_blood.kernels.Linear, enc: [f32], t: u64, lang: u64, mut dec: Decoding, frame0: u32) -> Vec<Token> {
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.n()
+    let toks: Vec<Token> = []
+    let i = dec.skip
+    while i < t {
+        let h = Vec.filled(jd, 0.0f32)
+        for j in 0..jd { h[j] = std.f32.tanh(ep[i * jd + j] + dec.out[j]) }
+        let logits = m.joiner.outputs[lang].apply(h, 1)
+        let dl = dur.apply(h, 1)
+        let best = 0u64
+        for j in 1..logits.len() { if logits[j] > logits[best] { best = j } }
+        let id = m.joiner.ids[lang][best]
+        let dt = if id == 0 { 1u64 } else { 0u64 }
+        for j in dt..dl.len() { if dl[j] > dl[dt] { dt = j } }
+        if id == 0 { dec.run = 0 }
+        else {
+            let lp = tinyasr_blood.kernels.log_softmax(logits)
+            toks.push(Token { id, frame: frame0 + i.to_u32(), logp: lp[best] })
+            m.advance(mut dec, id)
+            dec.run = if dt == 0 { dec.run + 1 } else { 0 }
+            if dec.run >= 5 { dt = 1; dec.run = 0 }
+        }
+        i += dt
+    }
+    dec.skip = i - t
+    toks
+}
+
+pub fn Model.head_on(m: Model, enc: [f32], t: u64, lang: u64) -> (Vec<Token>, Option<f32>) {
+    if t == 0 || m.encoder_dim() == 0 { return ([], .None) }
+    let d = m.encoder_dim()
+    let dec = Decoding.new(m, lang)
+    let toks = m.greedy(enc, t, lang, mut dec, 0)
+    let .Some(h) = m.head else { return (toks, .None) }
+    let n = std.num.min(t, HEAD_K)
+    let last = Vec.filled(HEAD_K * d, 0.0f32)
+    for i in 0..n * d { last[(HEAD_K - n) * d + i] = enc[(t - n) * d + i] }
+    let ctx = Vec.filled(m.context, 0u32)
+    for tok in toks { if tok.id != 12 { ctx.push(tok.id) } }
+    let y = m.decoder_y(ctx)
+    if m.lstm is .Some(l) {
+        let hs = Vec.filled(l.hidden, 0.0f32)
+        let cs = Vec.filled(l.hidden, 0.0f32)
+        l.step(m.dec_emb[0..m.dec_dim], mut hs, mut cs)
+        for tok in toks { if tok.id != 12 { l.step(m.dec_emb[tok.id.to_u64() * m.dec_dim..(tok.id.to_u64() + 1) * m.dec_dim], mut hs, mut cs) } }
+        let p = l.proj.apply(hs, 1)
+        for i in 0..y.len() { y[i] += l.gate * p[i] }
+    }
+    (toks, .Some(h.prob(last, n, y)))
+}
+
+pub struct FeedForward {
+    pub inp: tinyasr_blood.kernels.Linear
+    pub out: tinyasr_blood.kernels.Linear
+}
+
+pub fn FeedForward.add_to(f: FeedForward, mut x: Vec<f32>, t: u64) {
+    let h = f.inp.apply(x, t)
+    for i in 0..h.len() { h[i] = tinyasr_blood.kernels.swoosh_l(h[i]) }
+    let y = f.out.apply(h, t)
+    for i in 0..x.len() { x[i] += y[i] }
+}
+
+pub struct AttnWeights {
+    pub inp: tinyasr_blood.kernels.Linear
+    pub pos: tinyasr_blood.kernels.Linear
+    pub heads: u64
+    pub qd: u64
+    pub pd: u64
+}
+
+pub fn rel_pe(v: f32, dim: u64) -> Vec<f32> {
+    let out = Vec.filled(dim, 0.0f32)
+    let cl = std.f32.sqrt(dim.to_f32())
+    let xc = cl * std.f32.signum(v) * (std.f32.ln(std.f32.abs(v) + cl) - std.f32.ln(cl))
+    let ls = dim.to_f32() / std.f32.TAU
+    let a = std.f32.atan(xc / ls)
+    for f in 0..dim / 2 { out[2 * f] = std.f32.cos(a * (f + 1).to_f32()); out[2 * f + 1] = std.f32.sin(a * (f + 1).to_f32()) }
+    out[dim - 1] = 1.0f32
+    out
+}
+
+pub fn cat_cache(mut cache: Vec<f32>, new: [f32]) -> Vec<f32> {
+    let keep = cache.len()
+    let all = cache.clone()
+    for v in new { all.push(v) }
+    if keep > 0 { cache.clear(); for i in all.len() - keep..all.len() { cache.push(all[i]) } }
+    all
+}
+
+pub fn AttnWeights.apply(a: AttnWeights, x: [f32], t: u64, mut keys: Vec<f32>, left: u64, masked: [bool], pe: [f32]) -> Vec<f32> {
+    let h = a.heads
+    let qd = a.qd
+    let pd = a.pd
+    let qdim = h * qd
+    let y = a.inp.apply(x, t)
+    let width = 2 * qdim + h * pd
+    let nk = Vec.filled(t * qdim, 0.0f32)
+    for i in 0..t { for j in 0..qdim { nk[i * qdim + j] = y[i * width + qdim + j] } }
+    let k = cat_cache(mut keys, nk)
+    let tk = left + t
+    let np = left + 2 * t - 1
+    let p = a.pos.apply(pe, np)
+    let out = Vec.filled(h * t * tk, 0.0f32)
+    for hh in 0..h {
+        let q = Vec.filled(t * qd, 0.0f32)
+        for i in 0..t { for j in 0..qd { q[i * qd + j] = y[i * width + hh * qd + j] } }
+        let scores = tinyasr_blood.kernels.attn_qk(q, t, k, tk, qd, qdim, hh * qd)
+        for i in 0..t {
+            for j in 0..tk {
+                let z = scores[i * tk + j]
+                for c in 0..pd { z += y[i * width + 2 * qdim + hh * pd + c] * p[(t - 1 - i + j) * h * pd + hh * pd + c] }
+                scores[i * tk + j] = if masked[j] { -1000.0f32 } else { z }
+            }
+            let row = tinyasr_blood.kernels.softmax(scores[i * tk..(i + 1) * tk])
+            for j in 0..tk { out[(hh * t + i) * tk + j] = row[j] }
+        }
+    }
+    out
+}
+
+pub fn weighted(w: [f32], heads: u64, t: u64, tk: u64, v: [f32], d: u64) -> Vec<f32> {
+    let vd = v.len() / tk
+    let out = Vec.filled(t * heads * d, 0.0f32)
+    for hh in 0..heads {
+        let y = tinyasr_blood.kernels.attn_wv(w[hh * t * tk..(hh + 1) * t * tk], t, tk, v, d, vd, hh * d)
+        for i in 0..t { for j in 0..d { out[i * heads * d + hh * d + j] = y[i * d + j] } }
+    }
+    out
+}
+
+pub struct SelfAttn {
+    pub inp: tinyasr_blood.kernels.Linear
+    pub out: tinyasr_blood.kernels.Linear
+    pub heads: u64
+}
+
+pub fn SelfAttn.add_to(a: SelfAttn, mut x: Vec<f32>, t: u64, w: [f32], tk: u64, mut cache: Vec<f32>) {
+    let v = cat_cache(mut cache, a.inp.apply(x, t))
+    let z = weighted(w, a.heads, t, tk, v, a.inp.n() / a.heads)
+    let y = a.out.apply(z, t)
+    for i in 0..x.len() { x[i] += y[i] }
+}
+
+pub struct NonlinAttn {
+    pub inp: tinyasr_blood.kernels.Linear
+    pub out: tinyasr_blood.kernels.Linear
+    pub hid: u64
+}
+
+pub fn NonlinAttn.add_to(a: NonlinAttn, mut x: Vec<f32>, t: u64, w: [f32], tk: u64, mut cache: Vec<f32>) {
+    let z = a.inp.apply(x, t)
+    let xs = Vec.filled(t * a.hid, 0.0f32)
+    for i in 0..t { for j in 0..a.hid { xs[i * a.hid + j] = z[i * 3 * a.hid + a.hid + j] * std.f32.tanh(z[i * 3 * a.hid + j]) } }
+    let all = cat_cache(mut cache, xs)
+    let o = weighted(w[0..t * tk], 1, t, tk, all, a.hid)
+    for i in 0..t { for j in 0..a.hid { o[i * a.hid + j] *= z[i * 3 * a.hid + 2 * a.hid + j] } }
+    let y = a.out.apply(o, t)
+    for i in 0..x.len() { x[i] += y[i] }
+}
+
+pub struct Conv {
+    pub inp: tinyasr_blood.kernels.Linear
+    pub causal_w: Vec<f32>
+    pub causal_b: Vec<f32>
+    pub chunk_w: Vec<f32>
+    pub chunk_b: Vec<f32>
+    pub scale: Vec<f32>
+    pub out: tinyasr_blood.kernels.Linear
+    pub dim: u64
+    pub kernel: u64
+}
+
+pub fn Conv.add_to(c: Conv, mut x: Vec<f32>, t: u64, mut cache: Vec<f32>) {
+    let d = c.dim
+    let z = c.inp.apply(x, t)
+    let g = Vec.filled(t * d, 0.0f32)
+    for i in 0..t { for j in 0..d { g[i * d + j] = z[i * 2 * d + j] * tinyasr_blood.kernels.sigmoid(z[i * 2 * d + d + j]) } }
+    let y = tinyasr_blood.kernels.depthwise_causal(g, t, d, c.causal_w, c.causal_b, cache)
+    let all = cat_cache(mut cache, g)
+    let _all_len = all.len()
+    let chunk = tinyasr_blood.kernels.depthwise_chunk(g, t, d, c.chunk_w, c.chunk_b, c.scale)
+    for i in 0..y.len() { y[i] = tinyasr_blood.kernels.swoosh_r(y[i] + chunk[i]) }
+    let o = c.out.apply(y, t)
+    for i in 0..x.len() { x[i] += o[i] }
+}
+
+pub struct LayerState {
+    pub key: Vec<f32>
+    pub nonlin: Vec<f32>
+    pub val1: Vec<f32>
+    pub val2: Vec<f32>
+    pub conv1: Vec<f32>
+    pub conv2: Vec<f32>
+}
+
+pub struct Layer {
+    pub attn: AttnWeights
+    pub ff1: FeedForward
+    pub ff2: FeedForward
+    pub ff3: FeedForward
+    pub nonlin: NonlinAttn
+    pub sa1: SelfAttn
+    pub sa2: SelfAttn
+    pub conv1: Conv
+    pub conv2: Conv
+    pub norm: BiasNorm
+    pub bypass: Vec<f32>
+    pub bypass_mid: Vec<f32>
+}
+
+pub fn Layer.forward(l: Layer, mut x: Vec<f32>, t: u64, mut st: LayerState, left: u64, masked: [bool], pe: [f32]) {
+    let orig = x.clone()
+    let w = l.attn.apply(x, t, mut st.key, left, masked, pe)
+    let tk = left + t
+    l.ff1.add_to(mut x, t)
+    l.nonlin.add_to(mut x, t, w, tk, mut st.nonlin)
+    l.sa1.add_to(mut x, t, w, tk, mut st.val1)
+    l.conv1.add_to(mut x, t, mut st.conv1)
+    l.ff2.add_to(mut x, t)
+    tinyasr_blood.kernels.bypass(mut x, orig, l.bypass_mid)
+    l.sa2.add_to(mut x, t, w, tk, mut st.val2)
+    l.conv2.add_to(mut x, t, mut st.conv2)
+    l.ff3.add_to(mut x, t)
+    l.norm.apply(mut x)
+    tinyasr_blood.kernels.bypass(mut x, orig, l.bypass)
+}
+
+pub struct Stack {
+    pub layers: Vec<Layer>
+    pub dim: u64
+    pub ds: u64
+    pub down: Vec<f32>
+    pub combine: Vec<f32>
+}
+
+pub fn downsample(x: [f32], t: u64, d: u64, w: [f32]) -> (Vec<f32>, u64) {
+    let ds = w.len()
+    assert t > 0 && ds > 0 && x.len() == t * d
+    let dt = (t + ds - 1) / ds
+    let out = Vec.filled(dt * d, 0.0f32)
+    for i in 0..dt { for k in 0..ds { for j in 0..d { out[i * d + j] += w[k] * x[std.num.min(i * ds + k, t - 1) * d + j] } } }
+    (out, dt)
+}
+
+pub fn Stack.forward(s: Stack, mut x: Vec<f32>, t: u64, mut states: Vec<LayerState>, left_full: u64, masked_full: [bool], pos_dim: u64) {
+    let left = left_full / s.ds
+    let masked = Vec.filled(left + (t + s.ds - 1) / s.ds, false)
+    for j in 0..left { masked[j] = masked_full[j * s.ds] }
+    let orig = x.clone()
+    let dt = t
+    if s.ds > 1 { let pair = downsample(x, t, s.dim, s.down); x = pair.0; dt = pair.1 }
+    let np = left + 2 * dt - 1
+    let pe = Vec.filled(np * pos_dim, 0.0f32)
+    for i in 0..np { let row = rel_pe(i.to_f32() - (left + dt - 1).to_f32(), pos_dim); for j in 0..pos_dim { pe[i * pos_dim + j] = row[j] } }
+    for i in 0..s.layers.len() { s.layers[i].forward(mut x, dt, mut states[i], left, masked, pe) }
+    if s.ds > 1 {
+        let up = Vec.filled(t * s.dim, 0.0f32)
+        for i in 0..t { for j in 0..s.dim { up[i * s.dim + j] = x[i / s.ds * s.dim + j] } }
+        tinyasr_blood.kernels.bypass(mut up, orig, s.combine)
+        x = up
+    }
+}
+
+pub struct Embed {
+    pub c0: tinyasr_blood.kernels.Linear
+    pub c1: tinyasr_blood.kernels.Linear
+    pub c2: tinyasr_blood.kernels.Linear
+    pub dw_w: Vec<f32>
+    pub dw_b: Vec<f32>
+    pub pw1: tinyasr_blood.kernels.Linear
+    pub pw2: tinyasr_blood.kernels.Linear
+    pub out: tinyasr_blood.kernels.Linear
+    pub norm: BiasNorm
+}
+
+pub fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: tinyasr_blood.kernels.Linear, st: u64, sf: u64, pf: u64, pad: u64) -> (Vec<f32>, u64, u64) {
+    assert t >= 3 && f + 2 * pf >= 3 && x.len() == t * f * cin
+    let to = (t - 3) / st + 1
+    let fo = (f + 2 * pf - 3) / sf + 1
+    let col = Vec.filled(to * fo * 9 * cin, 0.0f32)
+    for i in 0..to { for j in 0..fo { for a in 0..3u64 { for b in 0..3u64 {
+        let ff = (j * sf + b).to_i64() - pf.to_i64()
+        if ff >= 0 && ff < f.to_i64() { for c in 0..cin { col[((i * fo + j) * 9 + a * 3 + b) * cin + c] = x[((i * st + a) * f + ff.to_u64()) * cin + c] } }
+    } } } }
+    let y = lin.apply(col, to * fo)
+    for i in 0..y.len() { y[i] = tinyasr_blood.kernels.swoosh_r(y[i]) }
+    let co = lin.n()
+    let out = Vec.filled((to + 2 * pad) * fo * co, 0.0f32)
+    for i in 0..y.len() { out[pad * fo * co + i] = y[i] }
+    (out, to, fo)
+}
+
+pub fn Embed.convs(e: Embed, feats: [f32], t: u64, pad: u64) -> (Vec<f32>, u64) {
+    let a = conv3(feats, t, 80, 1, e.c0, 1, 1, 1, 0)
+    let b = conv3(a.0, a.1, a.2, 8, e.c1, 2, 2, 0, 0)
+    let c = conv3(b.0, b.1, b.2, 32, e.c2, 1, 2, 0, pad)
+    (c.0, c.1)
+}
+
+pub fn Embed.convnext(e: Embed, rows: [f32], tin: u64) -> Vec<f32> {
+    let t = tin - 6
+    let row = 19u64 * 128
+    assert rows.len() == tin * row
+    let y = Vec.filled(t * row, 0.0f32)
+    for i in 0..t { for f in 0..19u64 { for c in 0..128u64 {
+        let z = e.dw_b[c]
+        for dt in 0..7u64 { for df in 0..7u64 {
+            let ff = (f + df).to_i64() - 3
+            if ff >= 0 && ff < 19 { z += e.dw_w[(dt * 7 + df) * 128 + c] * rows[(i + dt) * row + ff.to_u64() * 128 + c] }
+        } }
+        y[i * row + f * 128 + c] = z
+    } } }
+    let h = e.pw1.apply(y, t * 19)
+    for i in 0..h.len() { h[i] = tinyasr_blood.kernels.swoosh_l(h[i]) }
+    let out = e.pw2.apply(h, t * 19)
+    for i in 0..out.len() { out[i] += rows[3 * row + i] }
+    out
+}
+
+pub fn Embed.finish(e: Embed, x: [f32], t: u64) -> Vec<f32> {
+    let y = e.out.apply(x, t)
+    e.norm.apply(mut y)
+    y
+}
+
+pub fn Model.encode(m: Model, x: [f32], t: u64, mut states: Vec<Vec<LayerState>>, left: u64, masked: [bool]) -> (Vec<f32>, u64) {
+    let cur = x.to_vec()
+    let cd = m.stacks[0].dim
+    let outs: Vec<Vec<f32>> = []
+    for si in 0..m.stacks.len() {
+        let stack = m.stacks[si]
+        if stack.dim != cd {
+            let y = Vec.filled(t * stack.dim, 0.0f32)
+            for i in 0..t { for j in 0..std.num.min(stack.dim, cd) { y[i * stack.dim + j] = cur[i * cd + j] } }
+            cur = y
+            cd = stack.dim
+        }
+        stack.forward(mut cur, t, mut states[si], left, masked, m.pos_dim)
+        outs.push(cur.clone())
+    }
+    let d = m.encoder_dim()
+    let full = Vec.filled(t * d, 0.0f32)
+    for i in 0..t {
+        let at = 0u64
+        let prev = 0u64
+        for sj in 0..m.stacks.len() {
+            let si = m.stacks.len() - 1 - sj
+            let sd = m.stacks[si].dim
+            if sd > prev { for j in prev..sd { full[i * d + at] = outs[si][i * sd + j]; at += 1 }; prev = sd }
+        }
+    }
+    downsample(full, t, d, m.out_down)
+}
+
+pub fn Model.empty_states(m: Model, left: u64) -> Vec<Vec<LayerState>> {
+    let out: Vec<Vec<LayerState>> = []
+    for stack in m.stacks {
+        let ls: Vec<LayerState> = []
+        for layer in stack.layers {
+            let n = left / stack.ds
+            let d = stack.dim
+            ls.push(LayerState {
+                key: Vec.filled(n * layer.attn.heads * layer.attn.qd, 0.0f32),
+                nonlin: Vec.filled(n * layer.nonlin.hid, 0.0f32),
+                val1: Vec.filled(n * layer.sa1.inp.n(), 0.0f32),
+                val2: Vec.filled(n * layer.sa2.inp.n(), 0.0f32),
+                conv1: Vec.filled((layer.conv1.kernel / 2) * d, 0.0f32),
+                conv2: Vec.filled((layer.conv2.kernel / 2) * d, 0.0f32)
+            })
+        }
+        out.push(ls)
+    }
+    out
+}
+
+pub fn Model.encode_full(m: Model, feats: [f32], t: u64, lang: u64) -> (Vec<f32>, u64) {
+    if m.zap is .Some(z) { return z.encode(feats, t, m.lang_vec[lang], 0, 0) }
+    let .Some(e) = m.embed else { return ([], 0) }
+    let pair = e.convs(feats, t, 3)
+    let x = e.convnext(pair.0, pair.1 + 6)
+    let y = e.finish(x, pair.1)
+    for i in 0..pair.1 { for j in 0..m.lang_vec[lang].len() { y[i * m.lang_vec[lang].len() + j] += m.lang_vec[lang][j] } }
+    m.encode(y, pair.1, mut m.empty_states(0), 0, [])
+}
+
+pub struct Hyp {
+    pub dec: Decoding
+    pub logp: f32
+    pub toks: Vec<Token>
+    pub ctx: u16
+    pub pending: bool
+}
+
+@derive(Copy)
+priv struct Candidate {
+    priv score: f32
+    priv from: u64
+    priv index: u64
+    priv lp: f32
+}
+
+pub fn Model.beam(m: Model, enc: [f32], t: u64, lang: u64, beam: u64, graph: Option<tinyasr_blood.context.ContextGraph>) -> Vec<Token> {
+    if t == 0 || beam == 0 { return [] }
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.n()
+    let hyps: Vec<Hyp> = [Hyp { dec: Decoding.new(m, lang), logp: 0.0f32, toks: [], ctx: 0, pending: false }]
+    for frame in 0..t {
+        let candidates: Vec<Candidate> = []
+        for hi in 0..hyps.len() {
+            let hy = hyps[hi]
+            let hidden = Vec.filled(jd, 0.0f32)
+            for j in 0..jd { hidden[j] = std.f32.tanh(ep[frame * jd + j] + hy.dec.out[j]) }
+            let lp = tinyasr_blood.kernels.log_softmax(m.joiner.outputs[lang].apply(hidden, 1))
+            for ix in 0..lp.len() {
+                let id = m.joiner.ids[lang][ix]
+                let bonus = if id != 0 && graph is .Some(g) { tinyasr_blood.context.delta(g, hy.ctx, id) } else { 0.0f32 }
+                let score = hy.logp + lp[ix] + bonus
+                let at = 0u64
+                while at < candidates.len() && candidates[at].score >= score { at += 1 }
+                if at < beam {
+                    candidates.push(Candidate { score, from: hi, index: ix, lp: lp[ix] })
+                    let j = candidates.len() - 1
+                    while j > at { candidates[j] = candidates[j - 1]; j -= 1 }
+                    candidates[at] = Candidate { score, from: hi, index: ix, lp: lp[ix] }
+                    if candidates.len() > beam { candidates = candidates.slice(0, beam) }
+                }
+            }
+        }
+        let next: Vec<Hyp> = []
+        for cand in candidates {
+            let src = hyps[cand.from]
+            let id = m.joiner.ids[lang][cand.index]
+            let h = Hyp { dec: Decoding { ctx: src.dec.ctx.clone(), out: src.dec.out.clone(), h: src.dec.h.clone(), c: src.dec.c.clone(), lang, skip: src.dec.skip, run: src.dec.run }, logp: cand.score, toks: src.toks.clone(), ctx: src.ctx, pending: false }
+            if id != 0 {
+                if graph is .Some(g) { h.ctx = tinyasr_blood.context.step(g, h.ctx, id).0 }
+                h.toks.push(Token { id, frame: frame.to_u32(), logp: cand.lp })
+                m.advance(mut h.dec, id)
+            }
+            let same = std.u64.MAX
+            for j in 0..next.len() {
+                if next[j].toks.len() != h.toks.len() { continue }
+                let equal = for k in 0..h.toks.len() { if next[j].toks[k].id != h.toks[k].id { break false } } else { true }
+                if equal { same = j; break }
+            }
+            if same == std.u64.MAX { next.push(h) }
+            else {
+                let a = std.f32.max(next[same].logp, h.logp)
+                let b = std.f32.min(next[same].logp, h.logp)
+                next[same].logp = a + std.f32.log1p(std.f32.exp(b - a))
+            }
+        }
+        hyps = next
+    }
+    let best = 0u64
+    let top = std.f32.NEG_INFINITY
+    for i in 0..hyps.len() {
+        let score = hyps[i].logp + (if graph is .Some(g) { tinyasr_blood.context.finalize(g, hyps[i].ctx) } else { 0.0f32 })
+        if score > top { top = score; best = i }
+    }
+    hyps[best].toks.clone()
+}
+
+pub fn Hyp.duplicate(h: Hyp) -> Hyp {
+    Hyp {
+        dec: Decoding { ctx: h.dec.ctx.clone(), out: h.dec.out.clone(), h: h.dec.h.clone(), c: h.dec.c.clone(), lang: h.dec.lang, skip: h.dec.skip, run: h.dec.run },
+        logp: h.logp, toks: h.toks.clone(), ctx: h.ctx, pending: h.pending
+    }
+}
+
+pub fn merge_hyp(mut list: Vec<Hyp>, h: Hyp) {
+    for i in 0..list.len() {
+        if list[i].toks.len() != h.toks.len() { continue }
+        let same = for j in 0..h.toks.len() { if list[i].toks[j].id != h.toks[j].id { break false } } else { true }
+        if same {
+            let a = std.f32.max(list[i].logp, h.logp)
+            let b = std.f32.min(list[i].logp, h.logp)
+            list[i].logp = a + std.f32.log1p(std.f32.exp(b - a))
+            return
+        }
+    }
+    list.push(h.duplicate())
+}
+
+@derive(Copy)
+priv struct TdtCandidate {
+    priv score: f32
+    priv index: u64
+    priv duration: u64
+    priv lp: f32
+}
+
+pub fn Model.beam_tdt(m: Model, dur: tinyasr_blood.kernels.Linear, enc: [f32], t: u64, lang: u64, beam: u64, graph: Option<tinyasr_blood.context.ContextGraph>) -> Vec<Token> {
+    if t == 0 || beam == 0 { return [] }
+    let ep = m.joiner.enc.apply(enc, t)
+    let jd = m.joiner.enc.n()
+    let buckets: Vec<Vec<Hyp>> = []
+    for _ in 0..t { buckets.push([]) }
+    buckets[0].push(Hyp { dec: Decoding.new(m, lang), logp: 0.0f32, toks: [], ctx: 0, pending: false })
+    let done: Vec<Hyp> = []
+    for i in 0..t {
+        let cur = buckets[i].clone()
+        for _round in 0..6u64 {
+            if cur.is_empty() { break }
+            cur.sort_by { a, b => if a.logp > b.logp { .Less } else if a.logp < b.logp { .Greater } else { .Equal } }
+            cur = cur.slice(0, std.num.min(beam, cur.len()))
+            for j in 0..cur.len() {
+                if cur[j].pending {
+                    let id = cur[j].toks[cur[j].toks.len() - 1].id
+                    m.advance(mut cur[j].dec, id)
+                    cur[j].pending = false
+                }
+            }
+            let stay: Vec<Hyp> = []
+            for hi in 0..cur.len() {
+                let hy = cur[hi]
+                let hidden = Vec.filled(jd, 0.0f32)
+                for j in 0..jd { hidden[j] = std.f32.tanh(ep[i * jd + j] + hy.dec.out[j]) }
+                let lt = tinyasr_blood.kernels.log_softmax(m.joiner.outputs[lang].apply(hidden, 1))
+                let ld = tinyasr_blood.kernels.log_softmax(dur.apply(hidden, 1))
+                let cand: Vec<TdtCandidate> = []
+                for k in 0..lt.len() { for dt in 0..ld.len() {
+                    let id = m.joiner.ids[lang][k]
+                    if id == 0 && dt == 0 { continue }
+                    let bonus = if id != 0 && graph is .Some(g) { tinyasr_blood.context.delta(g, hy.ctx, id) } else { 0.0f32 }
+                    cand.push(TdtCandidate { score: hy.logp + lt[k] + ld[dt] + bonus, index: k, duration: dt, lp: lt[k] })
+                } }
+                cand.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+                for ci in 0..std.num.min(beam, cand.len()) {
+                    let c = cand[ci]
+                    let id = m.joiner.ids[lang][c.index]
+                    let nh = hy.duplicate()
+                    nh.logp = c.score
+                    if id != 0 {
+                        if graph is .Some(g) { nh.ctx = tinyasr_blood.context.step(g, nh.ctx, id).0 }
+                        nh.toks.push(Token { id, frame: i.to_u32(), logp: c.lp })
+                        nh.pending = true
+                    }
+                    if c.duration == 0 { merge_hyp(mut stay, nh) }
+                    else if i + c.duration >= t { merge_hyp(mut done, nh) }
+                    else { merge_hyp(mut buckets[i + c.duration], nh) }
+                }
+            }
+            cur = stay
+        }
+        for j in 0..cur.len() {
+            let nh = cur[j].duplicate()
+            if nh.pending {
+                m.advance(mut nh.dec, nh.toks[nh.toks.len() - 1].id)
+                nh.pending = false
+            }
+            if i + 1 >= t { merge_hyp(mut done, nh) } else { merge_hyp(mut buckets[i + 1], nh) }
+        }
+    }
+    if done.is_empty() { return [] }
+    let best = 0u64
+    let top = std.f32.NEG_INFINITY
+    for j in 0..done.len() {
+        let score = done[j].logp + (if graph is .Some(g) { tinyasr_blood.context.finalize(g, done[j].ctx) } else { 0.0f32 })
+        if score > top { best = j; top = score }
+    }
+    done[best].toks.clone()
+}
+
+pub fn Model.search(m: Model, enc: [f32], t: u64, lang: u64, beam: u64, graph: Option<tinyasr_blood.context.ContextGraph>) -> Vec<Token> {
+    if beam > 1 {
+        if m.dur is .Some(d) { return m.beam_tdt(d, enc, t, lang, beam, graph) }
+        m.beam(enc, t, lang, beam, graph)
+    } else { m.greedy(enc, t, lang, mut Decoding.new(m, lang), 0) }
+}
+
+pub fn Model.build_context_phrases(m: Model, lang: u64, phrases: [str], score: f32) -> Option<tinyasr_blood.context.ContextGraph> {
+    if lang >= m.joiner.ids.len() { return .None }
+    tinyasr_blood.context.from_phrases(m.pieces, m.joiner.ids[lang], phrases, score)
+}
+
+pub fn Model.build_context(m: Model, lang: u64, sources: [tinyasr_blood.context.Source], score: f32) -> Option<tinyasr_blood.context.ContextGraph> {
+    if lang >= m.joiner.ids.len() { return .None }
+    tinyasr_blood.context.from_sources(m.pieces, m.joiner.ids[lang], sources, score)
+}
+
+pub fn Model.has_head(m: Model) -> bool { m.head.is_some() }
+
+pub fn Model.encode_audio(m: Model, audio: [f32], lang: u64) -> Option<(Vec<f32>, u64)> {
+    let t = tinyasr_blood.fbank.Fbank.num_frames(audio.len())
+    if t < 16 { return .None }
+    let feats = tinyasr_blood.fbank.Fbank.new().frames(audio, 0, t)
+    .Some(m.encode_full(feats, t, lang))
+}
+
+pub fn Model.full(m: Model, audio: [f32], lang: u64, beam: u64, graph: Option<tinyasr_blood.context.ContextGraph>) -> Vec<Token> {
+    let .Some(pair) = m.encode_audio(audio, lang) else { return [] }
+    m.search(pair.0, pair.1, lang, beam, graph)
+}
+
+pub fn Model.full_head(m: Model, audio: [f32], lang: u64) -> (Vec<Token>, Option<f32>) {
+    let .Some(pair) = m.encode_audio(audio, lang) else { return ([], .None) }
+    m.head_on(pair.0, pair.1, lang)
+}
+
+pub fn transpose(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    assert x.len() == rows * cols
+    let out = Vec.filled(x.len(), 0.0f32)
+    for r in 0..rows { for c in 0..cols { out[c * rows + r] = x[r * cols + c] } }
+    out
+}
+
+priv fn load_ff(mut t: Tensors, name: str, dim: u64) -> Result<FeedForward, str> {
+    let inp = t.linear("${name}.in_proj", true, .None, dim)?
+    .Ok(FeedForward { out: t.linear("${name}.out_proj", true, .Some(dim), inp.n())?, inp })
+}
+
+priv fn load_sa(mut t: Tensors, name: str, dim: u64, heads: u64) -> Result<SelfAttn, str> {
+    let inp = t.linear("${name}.in_proj", true, .None, dim)?
+    if inp.n() % heads != 0 { return .Err(SHAPE) }
+    .Ok(SelfAttn { out: t.linear("${name}.out_proj", true, .Some(dim), inp.n())?, inp, heads })
+}
+
+priv fn load_conv(mut t: Tensors, name: str, dim: u64, kernel: u64) -> Result<Conv, str> {
+    let half = kernel / 2 + 1
+    let sc = t.vec("${name}.depthwise_conv.chunkwise_conv_scale", 2 * dim * kernel)?
+    let scale = transpose(sc[0..dim * kernel], dim, kernel)
+    let right = transpose(sc[dim * kernel..], dim, kernel)
+    for v in right { scale.push(v) }
+    .Ok(Conv {
+        inp: t.linear("${name}.in_proj", true, .Some(2 * dim), dim)?,
+        causal_w: transpose(t.vec("${name}.depthwise_conv.causal_conv.weight", dim * half)?, dim, half),
+        causal_b: t.vec("${name}.depthwise_conv.causal_conv.bias", dim)?,
+        chunk_w: transpose(t.vec("${name}.depthwise_conv.chunkwise_conv.weight", dim * kernel)?, dim, kernel),
+        chunk_b: t.vec("${name}.depthwise_conv.chunkwise_conv.bias", dim)?,
+        scale,
+        out: t.linear("${name}.out_proj", true, .Some(dim), dim)?,
+        dim, kernel
+    })
+}
+
+priv fn load_layer(mut t: Tensors, name: str, dim: u64, heads: u64, qd: u64, pd: u64, pos_dim: u64, kernel: u64) -> Result<Layer, str> {
+    let hid = 3 * dim / 4
+    .Ok(Layer {
+        attn: AttnWeights {
+            inp: t.linear("${name}.self_attn_weights.in_proj", true, .Some(2 * heads * qd + heads * pd), dim)?,
+            pos: t.linear("${name}.self_attn_weights.linear_pos", false, .Some(heads * pd), pos_dim)?, heads, qd, pd
+        },
+        ff1: load_ff(mut t, "${name}.feed_forward1", dim)?,
+        ff2: load_ff(mut t, "${name}.feed_forward2", dim)?,
+        ff3: load_ff(mut t, "${name}.feed_forward3", dim)?,
+        nonlin: NonlinAttn {
+            inp: t.linear("${name}.nonlin_attention.in_proj", true, .Some(3 * hid), dim)?,
+            out: t.linear("${name}.nonlin_attention.out_proj", true, .Some(dim), hid)?, hid
+        },
+        sa1: load_sa(mut t, "${name}.self_attn1", dim, heads)?,
+        sa2: load_sa(mut t, "${name}.self_attn2", dim, heads)?,
+        conv1: load_conv(mut t, "${name}.conv_module1", dim, kernel)?,
+        conv2: load_conv(mut t, "${name}.conv_module2", dim, kernel)?,
+        norm: BiasNorm.load(mut t, "${name}.norm", dim)?,
+        bypass: t.vec("${name}.bypass.bypass_scale", dim)?,
+        bypass_mid: t.vec("${name}.bypass_mid.bypass_scale", dim)?
+    })
+}
+
+priv fn load_stack(mut t: Tensors, si: u64, pos_dim: u64) -> Result<Stack, str> {
+    let dim = t.setting("encoder_dim.${si}", 4, 4096)?
+    let nl = t.setting("num_encoder_layers.${si}", 1, 64)?
+    let ds = t.setting("downsampling_factor.${si}", 1, 64)?
+    let heads = t.setting("num_heads.${si}", 1, 64)?
+    let qd = t.setting("query_head_dim.${si}", 1, 1024)?
+    let pd = t.setting("pos_head_dim.${si}", 1, 1024)?
+    let kernel = t.setting("cnn_module_kernel.${si}", 1, 255)?
+    let base = if ds == 1 { "encoder.encoders.${si}" } else { "encoder.encoders.${si}.encoder" }
+    let layers: Vec<Layer> = []
+    for li in 0..nl { layers.push(load_layer(mut t, "${base}.layers.${li}", dim, heads, qd, pd, pos_dim, kernel)?) }
+    let down = if ds == 1 { [] } else { tinyasr_blood.kernels.softmax(t.vec("encoder.encoders.${si}.downsample.bias", ds)?) }
+    let combine = if ds == 1 { [] } else { t.vec("encoder.encoders.${si}.out_combiner.bypass_scale", dim)? }
+    .Ok(Stack { layers, dim, ds, down, combine })
+}
+
+priv fn load_embed(mut t: Tensors, d0: u64) -> Result<Embed, str> {
+    let (dims, data) = t.take("encoder_embed.out.weight")?
+    let cols = 1u64
+    for i in 1..dims.len() { cols *= dims[i] }
+    if dims.is_empty() || dims[0] != d0 || cols != 19 * 128 { return .Err(SHAPE) }
+    let raw = (move data).f32s(dims)
+    let ordered = Vec.filled(d0 * cols, 0.0f32)
+    for r in 0..d0 { for p in 0..cols { ordered[r * cols + p] = raw[r * cols + (p % 128) * 19 + p / 128] } }
+    let pw1 = t.linear("encoder_embed.convnext.pointwise_conv1", true, .None, 128)?
+    .Ok(Embed {
+        c0: t.conv_linear("encoder_embed.conv.0", 8, 1)?,
+        c1: t.conv_linear("encoder_embed.conv.4", 32, 8)?,
+        c2: t.conv_linear("encoder_embed.conv.7", 128, 32)?,
+        dw_w: transpose(t.vec("encoder_embed.convnext.depthwise_conv.weight", 128 * 49)?, 128, 49),
+        dw_b: t.vec("encoder_embed.convnext.depthwise_conv.bias", 128)?,
+        pw2: t.linear("encoder_embed.convnext.pointwise_conv2", true, .Some(128u64), pw1.n())?,
+        pw1,
+        out: tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(ordered, d0, cols)), b: .Some(t.vec("encoder_embed.out.bias", d0)?) },
+        norm: BiasNorm.load(mut t, "encoder_embed.out_norm", d0)?
+    })
+}
+
+priv fn has_char(s: str, target: std.text.Char) -> bool {
+    for c in s.chars() { if c == target { return true } }
+    false
+}
+
+priv fn allowed_piece(pieces: [str], langs: [LangInfo], lang: u64, id: u64) -> bool {
+    if id >= pieces.len() { return true }
+    for c in pieces[id].chars() {
+        if has_char(langs[lang].own, c) { continue }
+        for other in 0..langs.len() { if other != lang && has_char(langs[other].own, c) { return false } }
+    }
+    true
+}
+
+pub fn Model.from_file(path: str) -> Result<Model, str> needs { std.sys.Fs } {
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(v) => v
+        .Err(_) => return .Err("model file: read failed")
+    }
+    Model.from_bytes(bytes)
+}
+
+pub fn Model.from_bytes(b: [u8]) -> Result<Model, str> {
+    let t = Tensors.parse(b)?
+    Model.from_tensors(mut t)
+}
+
+pub fn Model.from_tensors(mut t: Tensors) -> Result<Model, str> {
+    let left = t.setting("left_context", 0, 1024)?
+    let chunk = t.setting("chunk", 1, 512)?
+    let context = t.setting("context", 1, 16)?
+    let is_zap = t.text.lookup("arch") == .Some("zapformer") || t.cfg.lookup("arch") == .Some(1i32)
+    let stacks: Vec<Stack> = []
+    let out_down: Vec<f32> = []
+    let embed: Option<Embed> = .None
+    let zap: Option<tinyasr_blood.zapformer.ZapEncoder> = .None
+    let d0 = 0u64
+    let ed = 0u64
+    let pos_dim = 0u64
+    if is_zap {
+        let z = tinyasr_blood.zapformer.ZapEncoder.load(mut t)?
+        d0 = z.d0
+        ed = z.enc_dim
+        zap = .Some(z)
+    } else {
+        let ns = t.setting("n_stacks", 1, 16)?
+        pos_dim = t.setting("pos_dim", 2, 1024)?
+        for si in 0..ns { stacks.push(load_stack(mut t, si, pos_dim)?) }
+        d0 = stacks[0].dim
+        for stack in stacks { ed = std.num.max(ed, stack.dim) }
+        out_down = tinyasr_blood.kernels.softmax(t.vec_in("encoder.downsample_output.bias", 1, 64)?)
+        embed = .Some(load_embed(mut t, d0)?)
+    }
+    let nlang = t.setting("n_langs", 1, 256)?
+    let langs = languages(t, nlang)?
+    let le = t.vec_in("lang_embed.weight", nlang * d0, std.u64.MAX)?
+    let lang_vec: Vec<Vec<f32>> = []
+    for i in 0..nlang { lang_vec.push(le.slice(i * d0, (i + 1) * d0)) }
+    let (dd, demb) = t.take("decoder.embedding.weight")?
+    if dd.len() < 2 || dd[0] == 0 { return .Err(SHAPE) }
+    let dec_dim = 1u64
+    for i in 1..dd.len() { dec_dim *= dd[i] }
+    if dec_dim == 0 || dec_dim % 4 != 0 { return .Err(SHAPE) }
+    let dec_emb = (move demb).f32s(dd)
+    let k2 = if t.cfg.contains("dec_conv2_k") { t.setting("dec_conv2_k", 0, 16)? } else { 0u64 }
+    if k2 > context { return .Err(SHAPE) }
+    let k1 = if k2 > 1 { context - k2 + 1 } else { context }
+    let dec_conv = t.vec("decoder.conv.weight", dec_dim * 4 * k1)?
+    let dec_conv2: Option<DecConv2> = if k2 > 1 {
+        .Some(DecConv2 {
+            k2, dw_w: t.vec("decoder.conv2_dw.weight", dec_dim * k2)?, dw_b: t.vec("decoder.conv2_dw.bias", dec_dim)?,
+            lin_in: t.linear("decoder.conv2_in", true, .Some(dec_dim), dec_dim)?,
+            lin_out: t.linear("decoder.conv2_out", false, .Some(dec_dim), dec_dim / 2)?,
+            gate: t.scalar("decoder.conv2_gate.g")?
+        })
+    } else { .None }
+    if dec_conv2 is .Some(c2) && !std.f32.is_finite(c2.gate) { return .Err(SHAPE) }
+    let lang_dec: Vec<Vec<f32>> = []
+    if t.has("lang_dec.weight") {
+        let ld = t.vec_in("lang_dec.weight", nlang * dec_dim, std.u64.MAX)?
+        for i in 0..nlang { lang_dec.push(ld.slice(i * dec_dim, (i + 1) * dec_dim)) }
+    }
+    let shared = t.setting("shared", 0, 65536)?
+    let size = t.setting("lang_size", 0, 65536)?
+    let enc = t.linear("joiner.encoder_proj", true, .None, ed)?
+    let jd = enc.n()
+    let (od, odata) = t.take("joiner.output_linear.weight")?
+    if od.len() < 2 { return .Err(SHAPE) }
+    let output_width = 1u64
+    for i in 1..od.len() { output_width *= od[i] }
+    let vocab = od[0]
+    if vocab == 0 || output_width != jd || vocab > dd[0] || shared + nlang * size > vocab || shared + size == 0 { return .Err(SHAPE) }
+    let all_w = (move odata).f32s(od)
+    let all_b = t.vec("joiner.output_linear.bias", vocab)?
+    let outputs: Vec<tinyasr_blood.kernels.Linear> = []
+    let ids: Vec<Vec<u32>> = []
+    for lang in 0..nlang {
+        let own: Vec<u32> = []
+        let first = if lang == 0 || t.cfg.lookup("first_block_all") != .Some(0i32) { shared + size } else { shared }
+        for id in 0..first { if allowed_piece(t.pieces, langs, lang, id) { own.push(id.to_u32()) } }
+        if lang > 0 { for id in shared + lang * size..shared + (lang + 1) * size { if allowed_piece(t.pieces, langs, lang, id) { own.push(id.to_u32()) } } }
+        if own.is_empty() || own[0] != 0 { return .Err(SHAPE) }
+        let rows = Vec.filled(own.len() * jd, 0.0f32)
+        let bias = Vec.filled(own.len(), 0.0f32)
+        for i in 0..own.len() { let id = own[i].to_u64(); bias[i] = all_b[id]; for j in 0..jd { rows[i * jd + j] = all_w[id * jd + j] } }
+        outputs.push(tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(rows, own.len(), jd)), b: .Some(bias) })
+        ids.push(own)
+    }
+    let joiner = Joiner { enc, dec: t.linear("joiner.decoder_proj", true, .Some(jd), dec_dim)?, outputs, ids }
+    let dur: Option<tinyasr_blood.kernels.Linear> = if t.has("joiner.duration_linear.weight") { .Some(t.linear("joiner.duration_linear", true, .None, jd)?) } else { .None }
+    if dur is .Some(d) && d.n() < 2 { return .Err(SHAPE) }
+    let lstm: Option<Lstm> = if t.has("decoder.lstm.weight_ih_l0") {
+        let b1 = t.vec_in("decoder.lstm.bias_ih_l0", 4, 65536)?
+        let n = b1.len() / 4
+        if n == 0 || b1.len() != 4 * n { return .Err(SHAPE) }
+        let b2 = t.vec("decoder.lstm.bias_hh_l0", 4 * n)?
+        let bias = Vec.filled(4 * n, 0.0f32)
+        for i in 0..4 * n { bias[i] = b1[i] + b2[i] }
+        let ih = t.linear_named("decoder.lstm.weight_ih_l0", .None, .Some(4 * n), dec_dim)?
+        ih.b = .Some(bias)
+        .Some(Lstm {
+            ih, hh: t.linear_named("decoder.lstm.weight_hh_l0", .None, .Some(4 * n), n)?,
+            proj: t.linear_named("decoder.lstm_proj.weight", .None, .Some(dec_dim), n)?,
+            gate: t.scalar("decoder.lstm_gate_m.g")?, hidden: n
+        })
+    } else { .None }
+    let head = Head.load(mut t, ed, dec_dim)?
+    let vad = vad_thresholds(t.text)?
+    .Ok(Model { head, embed, zap, stacks, out_down, lang_vec, lang_dec, dec_emb, dec_conv, dec_conv2, dec_dim, context, joiner, lstm, dur, pos_dim, left, chunk, pieces: t.pieces.clone(), langs, vad_on: vad.0, vad_off: vad.1 })
+}
+
+priv fn zero_linear(n: u64, k: u64, bias: Vec<f32>) -> tinyasr_blood.kernels.Linear {
+    tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(Vec.filled(n * k, 0.0f32), n, k)), b: .Some(bias.clone()) }
+}
+
+priv fn tiny_ff() -> FeedForward { FeedForward { inp: zero_linear(4, 4, Vec.filled(4, 0.0f32)), out: zero_linear(4, 4, Vec.filled(4, 0.0f32)) } }
+
+priv fn tiny_conv() -> Conv {
+    Conv { inp: zero_linear(8, 4, Vec.filled(8, 0.0f32)), causal_w: Vec.filled(4, 0.0f32), causal_b: Vec.filled(4, 0.0f32), chunk_w: Vec.filled(4, 0.0f32), chunk_b: Vec.filled(4, 0.0f32), scale: Vec.filled(8, 0.0f32), out: zero_linear(4, 4, Vec.filled(4, 0.0f32)), dim: 4, kernel: 1 }
+}
+
+priv fn tiny_model() -> Model {
+    let layer = Layer {
+        attn: AttnWeights { inp: zero_linear(3, 4, Vec.filled(3, 0.0f32)), pos: zero_linear(1, 2, [0.0f32]), heads: 1, qd: 1, pd: 1 },
+        ff1: tiny_ff(), ff2: tiny_ff(), ff3: tiny_ff(),
+        nonlin: NonlinAttn { inp: zero_linear(9, 4, Vec.filled(9, 0.0f32)), out: zero_linear(4, 3, Vec.filled(4, 0.0f32)), hid: 3 },
+        sa1: SelfAttn { inp: zero_linear(4, 4, Vec.filled(4, 0.0f32)), out: zero_linear(4, 4, Vec.filled(4, 0.0f32)), heads: 1 },
+        sa2: SelfAttn { inp: zero_linear(4, 4, Vec.filled(4, 0.0f32)), out: zero_linear(4, 4, Vec.filled(4, 0.0f32)), heads: 1 },
+        conv1: tiny_conv(), conv2: tiny_conv(), norm: BiasNorm { bias: Vec.filled(4, 1.0f32), scale: 1.0f32 },
+        bypass: Vec.filled(4, 1.0f32), bypass_mid: Vec.filled(4, 1.0f32)
+    }
+    let embed = Embed {
+        c0: zero_linear(8, 9, Vec.filled(8, 0.0f32)),
+        c1: zero_linear(32, 72, Vec.filled(32, 0.0f32)),
+        c2: zero_linear(128, 288, Vec.filled(128, 0.0f32)),
+        dw_w: Vec.filled(49 * 128, 0.0f32), dw_b: Vec.filled(128, 0.0f32),
+        pw1: zero_linear(128, 128, Vec.filled(128, 0.0f32)), pw2: zero_linear(128, 128, Vec.filled(128, 0.0f32)),
+        out: zero_linear(4, 19 * 128, Vec.filled(4, 0.0f32)), norm: BiasNorm { bias: Vec.filled(4, 1.0f32), scale: 1.0f32 }
+    }
+    let head = Head {
+        e: zero_linear(2, 4, Vec.filled(2, 0.0f32)), pos: Vec.filled(100, 0.0f32),
+        att: zero_linear(1, 2, [0.0f32]), d: zero_linear(2, 4, Vec.filled(2, 0.0f32)),
+        out0: zero_linear(2, 6, Vec.filled(2, 0.0f32)), out2: zero_linear(1, 2, [0.0f32])
+    }
+    Model {
+        head: .Some(head), embed: .Some(embed), zap: .None, stacks: [Stack { layers: [layer], dim: 4, ds: 1, down: [], combine: [] }], out_down: [0.5f32, 0.5f32],
+        lang_vec: [Vec.filled(4, 0.0f32)], lang_dec: [], dec_emb: Vec.filled(8, 0.0f32), dec_conv: Vec.filled(16, 0.0f32), dec_conv2: .None,
+        dec_dim: 4, context: 1,
+        joiner: Joiner { enc: zero_linear(2, 4, Vec.filled(2, 0.0f32)), dec: zero_linear(2, 4, Vec.filled(2, 0.0f32)), outputs: [zero_linear(2, 2, [0.0f32, 2.0f32])], ids: [[0u32, 1u32]] },
+        lstm: .None, dur: .None,
+        pos_dim: 2, left: 0, chunk: 2, pieces: ["<blk>", "▁yes"], langs: [lang_info("en")], vad_on: 0.5f32, vad_off: 0.35f32
+    }
+}
+
+test "tiny Zipformer2 audio to greedy beam and end of turn" {
+    let m = tiny_model()
+    let audio = Vec.filled(16 * 160, 0.0f32)
+    let .Some(pair) = m.encode_audio(audio, 0) else { assert false; return }
+    assert pair.1 == 2 && pair.0.len() == 8
+    let greedy = m.search(pair.0, pair.1, 0, 1, .None)
+    assert greedy.len() == 6 && greedy[0].id == 1
+    let graph = tinyasr_blood.context.from_token_seqs([[1u32, 1u32]], 2, 1.3f32)
+    let beam = m.search(pair.0, pair.1, 0, 2, .Some(graph))
+    assert beam.len() > 0 && beam[0].id == 1
+    let head = m.head_on(pair.0, pair.1, 0)
+    assert head.0.len() == greedy.len()
+    assert head.1 == .Some(0.5f32)
+}
+
+pub struct Stream {
+    pub model: Model
+    pub lang: u64
+    pub fb: tinyasr_blood.fbank.Fbank
+    pub audio: Vec<f32>
+    pub audio0: u64
+    pub feats: Vec<f32>
+    pub feat0: u64
+    pub nfeat: u64
+    pub chunks: u64
+    pub embed_cache: Vec<f32>
+    pub zap_feats: Vec<f32>
+    pub states: Vec<Vec<LayerState>>
+    pub processed: u64
+    pub dec: Decoding
+    pub enc: Vec<f32>
+    pub keep_enc: bool
+    pub finished: bool
+}
+
+pub fn Stream.new(m: Model, lang: u64) -> Stream {
+    Stream {
+        model: m.clone(), lang, fb: tinyasr_blood.fbank.Fbank.new(), audio: [], audio0: 0, feats: [], feat0: 0, nfeat: 0, chunks: 0,
+        embed_cache: Vec.filled(3 * 19 * 128, 0.0f32), zap_feats: [], states: m.empty_states(m.left), processed: 0,
+        dec: Decoding.new(m, lang), enc: [], keep_enc: false, finished: false
+    }
+}
+
+pub fn Model.stream(m: Model, lang: u64) -> Stream { Stream.new(m, lang) }
+
+pub fn Stream.window(s: Stream) -> u64 { 2 * s.model.chunk + 13 }
+
+pub fn Stream.accept(mut s: Stream, x: [f32]) -> Vec<Token> {
+    for v in x { s.audio.push(v) }
+    let total = s.audio0 + s.audio.len()
+    let ready = if s.finished { tinyasr_blood.fbank.Fbank.num_frames(total) } else { tinyasr_blood.fbank.Fbank.num_ready(total) }
+    if ready > s.nfeat {
+        let fresh = s.fb.frames_at(s.audio, s.audio0, s.nfeat, ready)
+        for v in fresh { s.feats.push(v) }
+        s.nfeat = ready
+    }
+    let win = s.window()
+    let step = 2 * s.model.chunk
+    let out: Vec<Token> = []
+    while s.chunks * step + win <= s.nfeat {
+        let f0 = s.chunks * step - s.feat0
+        let window = s.feats.slice(f0 * 80, (f0 + win) * 80)
+        let toks = s.chunk(window)
+        for tok in toks { out.push(tok) }
+        s.chunks += 1
+    }
+    let keep_feat = s.chunks * step
+    if keep_feat > s.feat0 {
+        s.feats = s.feats.slice((keep_feat - s.feat0) * 80, s.feats.len())
+        s.feat0 = keep_feat
+    }
+    if s.nfeat > 0 {
+        let keep_audio = std.num.max(if s.nfeat * 160 > 120 { s.nfeat * 160 - 120 } else { 0u64 }, s.audio0)
+        if keep_audio > s.audio0 {
+            s.audio = s.audio.slice(keep_audio - s.audio0, s.audio.len())
+            s.audio0 = keep_audio
+        }
+    }
+    out
+}
+
+pub fn Stream.finish(mut s: Stream) -> Vec<Token> {
+    let pad = Vec.filled(std.num.max(s.window() * 160, 16000u64), 0.0f32)
+    let out = s.accept(pad)
+    s.finished = true
+    let tail = s.accept([])
+    for tok in tail { out.push(tok) }
+    out
+}
+
+pub fn Stream.chunk(mut s: Stream, feats: [f32]) -> Vec<Token> {
+    let m = s.model
+    if m.zap is .Some(z) {
+        let win = s.window()
+        let step = 2 * m.chunk
+        if s.zap_feats.is_empty() { s.zap_feats = feats.to_vec() }
+        else { for i in (win - step) * 80..win * 80 { s.zap_feats.push(feats[i]) } }
+        let max_f = 2 * (m.left + m.chunk) + 16
+        let nf = s.zap_feats.len() / 80
+        if nf > max_f { s.zap_feats = s.zap_feats.slice((nf - max_f) * 80, s.zap_feats.len()) }
+        let (enc, te) = z.encode(s.zap_feats, s.zap_feats.len() / 80, m.lang_vec[s.lang], m.chunk, m.left)
+        let take = std.num.min(std.num.max(m.chunk / 2, 1u64), te)
+        if take == 0 { return [] }
+        let part = enc.slice((te - take) * z.enc_dim, te * z.enc_dim)
+        if s.keep_enc { for v in part { s.enc.push(v) } }
+        return m.greedy(part, take, s.lang, mut s.dec, (s.chunks * std.num.max(m.chunk / 2, 1u64)).to_u32())
+    }
+    let .Some(emb) = m.embed else { return [] }
+    let pair = emb.convs(feats, s.window(), 0)
+    let row = 19u64 * 128
+    let rows = s.embed_cache.clone()
+    for v in pair.0 { rows.push(v) }
+    let t = pair.1 - 3
+    let y = emb.convnext(rows, pair.1 + 3)
+    s.embed_cache = rows.slice(t * row, (t + 3) * row)
+    let e = emb.finish(y, t)
+    for i in 0..t { for j in 0..m.lang_vec[s.lang].len() { e[i * m.lang_vec[s.lang].len() + j] += m.lang_vec[s.lang][j] } }
+    let masked = Vec.filled(m.left, false)
+    for i in 0..m.left { masked[i] = i + s.processed < m.left }
+    s.processed += t
+    let encoded = m.encode(e, t, mut s.states, m.left, masked)
+    if s.keep_enc { for v in encoded.0 { s.enc.push(v) } }
+    m.greedy(encoded.0, encoded.1, s.lang, mut s.dec, (s.chunks * t / 2).to_u32())
+}
+
+test "tiny Zipformer2 streaming cache runs chunks" {
+    let m = tiny_model()
+    m.left = 2
+    let s = m.stream(0)
+    let out = s.accept(Vec.filled(8000, 0.0f32))
+    assert out.len() > 0
+    assert s.chunks > 0
+    assert s.processed == s.chunks * m.chunk
+    assert s.audio.len() < 8000
+    assert s.feats.len() < s.window() * 80
+    assert s.states[0][0].key.len() == 2
+    let tail = s.finish()
+    assert tail.len() > 0
+}
+
+test "tiny Zipformer2 duration beam and LSTM decoder" {
+    let m = tiny_model()
+    m.dur = .Some(zero_linear(2, 2, [0.0f32, 2.0f32]))
+    m.lstm = .Some(Lstm { ih: zero_linear(8, 4, Vec.filled(8, 0.0f32)), hh: zero_linear(8, 2, Vec.filled(8, 0.0f32)), proj: zero_linear(4, 2, Vec.filled(4, 0.0f32)), gate: 1.0f32, hidden: 2 })
+    let enc = Vec.filled(8, 0.0f32)
+    let greedy = m.search(enc, 2, 0, 1, .None)
+    assert greedy.len() == 2
+    let beam = m.search(enc, 2, 0, 2, .None)
+    assert beam.len() > 0
+    assert m.head_on(enc, 2, 0).1 == .Some(0.5f32)
+}
+
+test "joiner language ownership filters foreign pieces" {
+    let en = lang_info("en")
+    let uk = lang_info("uk")
+    uk.own = "ґҐ"
+    let pieces = ["<blk>", "▁good", "▁ґрунт"]
+    let langs = [en, uk]
+    assert allowed_piece(pieces, langs, 0, 0)
+    assert !allowed_piece(pieces, langs, 0, 2)
+    assert allowed_piece(pieces, langs, 1, 2)
+}
+
+priv fn Tensors.put_tensor(mut t: Tensors, name: str, dims: Vec<u64>, values: Vec<f32>) {
+    let n = 1u64
+    for d in dims { n *= d }
+    assert n == values.len()
+    let off = t.data.len()
+    for v in values {
+        let bits = v.to_bits()
+        t.data.push((bits & 255u32).to_u8())
+        t.data.push(((bits >> 8) & 255u32).to_u8())
+        t.data.push(((bits >> 16) & 255u32).to_u8())
+        t.data.push(((bits >> 24) & 255u32).to_u8())
+    }
+    t.tensors.insert(name.clone(), Entry { dims: dims.clone(), meta: TensorMeta.F32 { off, len: values.len() * 4 } })
+}
+
+priv fn Tensors.put_linear(mut t: Tensors, name: str, n: u64, k: u64, with_bias: bool) {
+    t.put_tensor("${name}.weight", [n, k], Vec.filled(n * k, 0.0f32))
+    if with_bias { t.put_tensor("${name}.bias", [n], Vec.filled(n, 0.0f32)) }
+}
+
+priv fn Tensors.put_ff(mut t: Tensors, name: str) {
+    t.put_linear("${name}.in_proj", 4, 4, true)
+    t.put_linear("${name}.out_proj", 4, 4, true)
+}
+
+priv fn Tensors.put_conv_module(mut t: Tensors, name: str) {
+    t.put_linear("${name}.in_proj", 8, 4, true)
+    t.put_tensor("${name}.depthwise_conv.causal_conv.weight", [4, 1], Vec.filled(4, 0.0f32))
+    t.put_tensor("${name}.depthwise_conv.causal_conv.bias", [4], Vec.filled(4, 0.0f32))
+    t.put_tensor("${name}.depthwise_conv.chunkwise_conv.weight", [4, 1], Vec.filled(4, 0.0f32))
+    t.put_tensor("${name}.depthwise_conv.chunkwise_conv.bias", [4], Vec.filled(4, 0.0f32))
+    t.put_tensor("${name}.depthwise_conv.chunkwise_conv_scale", [2, 4, 1], Vec.filled(8, 0.0f32))
+    t.put_linear("${name}.out_proj", 4, 4, true)
+}
+
+priv fn tiny_tensors() -> Tensors {
+    let t = Tensors { cfg: Map.new<str, i32>(), text: Map.new<str, str>(), pieces: ["<blk>", "▁yes"], tensors: Map.new<str, Entry>(), data: [] }
+    for pair in [("left_context", 0i32), ("chunk", 2i32), ("context", 1i32), ("n_stacks", 1i32), ("pos_dim", 2i32), ("encoder_dim.0", 4i32), ("num_encoder_layers.0", 1i32), ("downsampling_factor.0", 1i32), ("num_heads.0", 1i32), ("query_head_dim.0", 1i32), ("pos_head_dim.0", 1i32), ("cnn_module_kernel.0", 1i32), ("n_langs", 1i32), ("shared", 1i32), ("lang_size", 1i32)] { t.cfg.insert(pair.0.clone(), pair.1) }
+    t.text.insert("lang.0", "en")
+    t.text.insert("vad_on", "0.4")
+    t.text.insert("vad_off", "0.3")
+    let p = "encoder.encoders.0.layers.0"
+    t.put_linear("${p}.self_attn_weights.in_proj", 3, 4, true)
+    t.put_linear("${p}.self_attn_weights.linear_pos", 1, 2, false)
+    for name in ["feed_forward1", "feed_forward2", "feed_forward3"] { t.put_ff("${p}.${name}") }
+    t.put_linear("${p}.nonlin_attention.in_proj", 9, 4, true)
+    t.put_linear("${p}.nonlin_attention.out_proj", 4, 3, true)
+    for name in ["self_attn1", "self_attn2"] {
+        t.put_linear("${p}.${name}.in_proj", 4, 4, true)
+        t.put_linear("${p}.${name}.out_proj", 4, 4, true)
+    }
+    for name in ["conv_module1", "conv_module2"] { t.put_conv_module("${p}.${name}") }
+    t.put_tensor("${p}.norm.bias", [4], Vec.filled(4, 1.0f32))
+    t.put_tensor("${p}.norm.log_scale", [1], [0.0f32])
+    t.put_tensor("${p}.bypass.bypass_scale", [4], Vec.filled(4, 1.0f32))
+    t.put_tensor("${p}.bypass_mid.bypass_scale", [4], Vec.filled(4, 1.0f32))
+    t.put_tensor("encoder.downsample_output.bias", [2], [0.0f32, 0.0f32])
+    for pair in [("encoder_embed.conv.0", 8u64, 1u64), ("encoder_embed.conv.4", 32u64, 8u64), ("encoder_embed.conv.7", 128u64, 32u64)] {
+        t.put_tensor("${pair.0}.weight", [pair.1, pair.2, 3, 3], Vec.filled(pair.1 * pair.2 * 9, 0.0f32))
+        t.put_tensor("${pair.0}.bias", [pair.1], Vec.filled(pair.1, 0.0f32))
+    }
+    t.put_tensor("encoder_embed.convnext.depthwise_conv.weight", [128, 7, 7], Vec.filled(128 * 49, 0.0f32))
+    t.put_tensor("encoder_embed.convnext.depthwise_conv.bias", [128], Vec.filled(128, 0.0f32))
+    t.put_linear("encoder_embed.convnext.pointwise_conv1", 128, 128, true)
+    t.put_linear("encoder_embed.convnext.pointwise_conv2", 128, 128, true)
+    t.put_tensor("encoder_embed.out.weight", [4, 19 * 128], Vec.filled(4 * 19 * 128, 0.0f32))
+    t.put_tensor("encoder_embed.out.bias", [4], Vec.filled(4, 0.0f32))
+    t.put_tensor("encoder_embed.out_norm.bias", [4], Vec.filled(4, 1.0f32))
+    t.put_tensor("encoder_embed.out_norm.log_scale", [1], [0.0f32])
+    t.put_tensor("lang_embed.weight", [1, 4], Vec.filled(4, 0.0f32))
+    t.put_tensor("decoder.embedding.weight", [2, 4], Vec.filled(8, 0.0f32))
+    t.put_tensor("decoder.conv.weight", [4, 4, 1], Vec.filled(16, 0.0f32))
+    t.put_linear("joiner.encoder_proj", 2, 4, true)
+    t.put_linear("joiner.decoder_proj", 2, 4, true)
+    t.put_tensor("joiner.output_linear.weight", [2, 2], Vec.filled(4, 0.0f32))
+    t.put_tensor("joiner.output_linear.bias", [2], [0.0f32, 2.0f32])
+    t.put_linear("eou_head.e.0", 2, 4, true)
+    t.put_tensor("eou_head.pos", [50, 2], Vec.filled(100, 0.0f32))
+    t.put_linear("eou_head.att", 1, 2, true)
+    t.put_linear("eou_head.d.0", 2, 4, true)
+    t.put_linear("eou_head.out.0", 2, 6, true)
+    t.put_linear("eou_head.out.2", 1, 2, true)
+    t
+}
+
+test "tiny TZF tensor loader reaches recognition and head" {
+    let t = tiny_tensors()
+    let .Ok(m) = Model.from_tensors(mut t) else { assert false; return }
+    let audio = Vec.filled(16 * 160, 0.0f32)
+    let greedy = m.full(audio, 0, 1, .None)
+    assert greedy.len() == 6
+    assert m.full_head(audio, 0).1 == .Some(0.5f32)
+}
+
+priv fn write_u16(mut out: Vec<u8>, n: u64) {
+    out.push((n & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+}
+
+priv fn write_u32(mut out: Vec<u8>, n: u64) {
+    for shift in [0u64, 8u64, 16u64, 24u64] { out.push(((n >> shift) & 255).to_u8()) }
+}
+
+priv fn write_string(mut out: Vec<u8>, s: str) {
+    write_u16(mut out, s.len())
+    for b in std.bytes.of_str(s) { out.push(b) }
+}
+
+priv fn tiny_tzf(t: Tensors) -> Vec<u8> {
+    let out: Vec<u8> = [84u8, 90u8, 70u8, 51u8]
+    write_u32(mut out, t.cfg.len())
+    for key in t.cfg.keys_view() { write_string(mut out, key); write_u32(mut out, t.cfg.lookup(key).unwrap_or(0).to_u64()) }
+    write_u32(mut out, t.text.len())
+    for key in t.text.keys_view() { write_string(mut out, key); write_string(mut out, t.text.lookup(key) ?? "") }
+    write_u32(mut out, t.tensors.len())
+    for key in t.tensors.keys_view() {
+        let .Some(entry) = t.tensors.get_view(key) else { continue }
+        write_string(mut out, key)
+        out.push(0u8)
+        out.push(entry.dims.len().to_u8())
+        for d in entry.dims { write_u32(mut out, d) }
+        while out.len() % 4 != 0 { out.push(0u8) }
+        if entry.meta is .F32 { off, len } { for i in off..off + len { out.push(t.data[i]) } }
+    }
+    write_u32(mut out, t.pieces.len())
+    for piece in t.pieces { write_string(mut out, piece) }
+    out
+}
+
+test "synthetic TZF3 bytes load full Zipformer2 pipeline" {
+    let bytes = tiny_tzf(tiny_tensors())
+    let .Ok(m) = Model.from_bytes(bytes) else { assert false; return }
+    let audio = Vec.filled(16 * 160, 0.0f32)
+    assert m.full(audio, 0, 1, .None).len() == 6
+    assert m.full_head(audio, 0).1 == .Some(0.5f32)
+}
+
+// Small in-memory fixture used by the public API integration test.
+pub fn synthetic_tzf_bytes() -> Vec<u8> { tiny_tzf(tiny_tensors()) }
+
+test "Zapformer architecture loads synthetic in-memory tensors and encodes" {
+    let t = tiny_tensors()
+    t.cfg.insert("arch", 1i32)
+    t.cfg.insert("output_downsampling_factor", 1i32)
+    t.cfg.insert("value_head_dim.0", 1i32)
+    t.cfg.insert("cnn_module_kernel.0", 0i32)
+    let base = "encoder.encoders.0"
+    t.put_tensor("${base}.proj.weight", [4, 4], Vec.filled(16, 0.0f32))
+    t.put_tensor("${base}.input_scale", [1], [1.0f32])
+    t.put_tensor("${base}.residual_scales", [2], [0.0f32, 0.0f32])
+    let layer = "${base}.layers.0"
+    t.put_ff("${layer}.feed_forward1")
+    let attn = "${layer}.self_attn"
+    t.put_tensor("${attn}.in_norm.scale", [1], [1.0f32])
+    t.put_tensor("${attn}.in_norm.eps", [1], [1.0f32])
+    t.put_linear("${attn}.qkp_in_proj", 3, 4, true)
+    t.put_tensor("${attn}.rel_pos.weight", [1, 1, 128], Vec.filled(128, 0.0f32))
+    t.put_linear("${attn}.vg_in_proj", 3, 4, true)
+    t.put_tensor("${attn}.weighted_mean.weights", [1], [0.0f32])
+    t.put_linear("${attn}.out_proj", 4, 1, true)
+    for pair in [("scale", 1.0f32), ("offset", 0.0f32), ("ballast_rms", 1.0f32), ("ballast_frames", 1.0f32)] { t.put_tensor("${layer}.norm.${pair.0}", [1], [pair.1]) }
+    t.put_tensor("encoder.out_norm.scale", [1], [1.0f32])
+    t.put_tensor("encoder.out_norm.eps", [1], [1.0f32])
+    t.put_tensor("encoder_embed.out.weight", [4, 128, 19], Vec.filled(4 * 128 * 19, 0.0f32))
+    t.put_tensor("encoder_embed.out.bias", [4], Vec.filled(4, 0.0f32))
+    t.put_linear("encoder_embed.convnext.pointwise_conv1", 128, 128, true)
+    t.put_linear("encoder_embed.convnext.pointwise_conv2", 128, 128, true)
+    t.put_linear("encoder_embed.conv.0", 16, 9, true)
+    t.put_linear("encoder_embed.conv.3", 64, 144, true)
+    t.put_linear("encoder_embed.conv.5", 128, 576, true)
+    t.put_tensor("encoder_embed.convnext.depthwise_conv.weight", [128, 49], Vec.filled(128 * 49, 0.0f32))
+    t.put_tensor("encoder_embed.convnext.depthwise_conv.bias", [128], Vec.filled(128, 0.0f32))
+    let .Ok(m) = Model.from_tensors(mut t) else { assert false; return }
+    assert m.zap.is_some() && m.stacks.is_empty() && m.encoder_dim() == 4
+    let (enc, n) = m.encode_full(Vec.filled(9 * 80, 0.0f32), 9, 0)
+    assert n == 1 && enc.len() == 4
+}

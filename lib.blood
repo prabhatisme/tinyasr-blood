@@ -1,0 +1,221 @@
+namespace tinyasr_blood
+
+pub const SAMPLE_RATE: u32 = 16000
+pub const DEFAULT_BEAM: u64 = 4
+
+pub fn version() -> u32 { 10 }
+
+priv fn same_code(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y || (x == 45u8 || x == 95u8) && (y == 45u8 || y == 95u8) { continue }
+        let xl = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let yl = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if xl != yl { return false }
+    }
+    true
+}
+
+pub fn one_lang(codes: [str], requested: str) -> Result<u64, str> {
+    let lang = requested.trim()
+    let what = if lang.is_empty() { "no language given: " }
+        else if lang.contains(",") || lang.contains(";") || lang.contains(" ") || lang.contains("|") || lang.contains("+") { "several languages given: " }
+        else { "" }
+    if what.is_empty() {
+        for i in 0..codes.len() {
+            if same_code(codes[i], lang) { return .Ok(i) }
+        }
+        for i in 0..codes.len() {
+            let code = codes[i]
+            let end = loop (j: u64 = 0) {
+                if j >= code.len() || code.byte(j) == 45u8 || code.byte(j) == 95u8 { break j }
+                continue(j + 1)
+            }
+            if same_code(code[0..end], lang) { return .Ok(i) }
+        }
+    }
+    let why = if what.is_empty() { "this model does not have the language given: " } else { what }
+    let e = why.clone()
+    e.push("tinyasr recognizes in exactly one, of this model's: ")
+    for i in 0..codes.len() {
+        if i > 0 { e.push(", ") }
+        e.push(codes[i])
+    }
+    e.push(". To choose among several, run tinylid first (tinylid_detect; Rust: lid::Model::detect) and pass its answer")
+    .Err(e)
+}
+
+pub struct Word {
+    pub text: str
+    pub start: f32
+    pub end: f32
+    pub join: bool
+}
+
+pub enum Event {
+    Commit(Vec<Word>)
+    Replace(Vec<Word>)
+    Partial { open: Vec<Word>, tail: Vec<Word> }
+    Eou { at: f32, p: f32 }
+}
+
+test "version and constants" {
+    assert version() == 10
+    assert SAMPLE_RATE == 16000
+    assert DEFAULT_BEAM == 4
+}
+
+test "exactly one language" {
+    let uz = ["en", "uz-Latn", "uz-Latin-Russian", "uz-Cyrl"]
+    for i in 0..uz.len() { assert one_lang(uz, uz[i]) == .Ok(i) }
+    assert one_lang(uz, " UZ_cyrl ") == .Ok(3)
+    assert one_lang(uz, "uz") == .Ok(1)
+    assert one_lang(["bg", "sr", "sr_latn"], "sr") == .Ok(1)
+    assert one_lang(["bg", "sr", "sr_latn"], "sr-Latn") == .Ok(2)
+    assert one_lang(["nl", "no-Bokmål", "no-Nynorsk"], "no") == .Ok(1)
+    assert one_lang(["fa"], "fa") == .Ok(0)
+    assert one_lang(["fa"], "").is_err()
+    assert one_lang(["fa"], "en").is_err()
+    assert one_lang(["fa"], "fa,en").is_err()
+}
+
+test "language errors explain selection" {
+    let codes = ["en", "ru", "uk"]
+    for lang in ["", " ", "en,ru", "en ru", "en,", "de", "e"] {
+        let r = one_lang(codes, lang)
+        assert r.is_err()
+        if r is .Err(e) {
+            assert e.contains("en, ru, uk")
+            assert e.contains("tinylid_detect")
+            if lang.trim().is_empty() { assert e.contains("no language") }
+            else if lang.contains(",") || lang.contains(" ") { assert e.contains("several") }
+            else { assert e.contains("does not have") }
+        }
+    }
+}
+
+pub const DEFAULT_CONTEXT_SCORE: f32 = tinyasr_blood.context.DEFAULT_CONTEXT_SCORE
+pub struct Files { pub asr: Vec<u8>, pub vad: Vec<u8> }
+pub struct Models { pub asr: tinyasr_blood.model.Model, pub vad: tinyasr_blood.vad.Vad, pub para: Option<tinyasr_blood.tinypar.TinyPar> }
+pub fn Models.load(files: Files) -> Result<Models, str> {
+    .Ok(Models { asr: tinyasr_blood.model.Model.from_bytes(files.asr)?, vad: tinyasr_blood.vad.Vad.from_onnx(files.vad)?, para: .None })
+}
+pub fn Models.load_file(asr_path: str, vad_path: str) -> Result<Models, str> needs { std.sys.Fs } {
+    let asr = tinyasr_blood.model.Model.from_file(asr_path)?
+    let vad_bytes = match (try std.sys.Fs.read(vad_path)) {
+        .Ok(v) => v
+        .Err(_) => return .Err("VAD file: read failed")
+    }
+    .Ok(Models { asr, vad: tinyasr_blood.vad.Vad.from_onnx(vad_bytes)?, para: .None })
+}
+
+pub fn Models.set_para(mut m: Models, bytes: [u8]) -> Result<(), str> {
+    m.para = .Some(tinyasr_blood.tinypar.TinyPar.from_bytes(bytes)?)
+    .Ok(())
+}
+pub fn Models.langs(m: Models) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in m.asr.langs { out.push(l.code.clone()) }
+    out
+}
+pub fn Models.chunk_ms(m: Models) -> u32 { (m.asr.chunk * 20).to_u32() }
+test "Models optionally loads TPAR4 paragraph model" {
+    let files = Files { asr: tinyasr_blood.model.synthetic_tzf_bytes(), vad: tinyasr_blood.vad.synthetic_onnx_bytes() }
+    let .Ok(m) = Models.load(files) else { assert false
+        return }
+    assert m.para.is_none()
+    assert m.set_para(tinyasr_blood.tinypar.synthetic_bytes()).is_ok()
+    assert m.para.is_some()
+    let .Ok(s) = Session.new(m, "en", Options.default()) else {
+        assert false
+        return
+    }
+    let audio = Vec.filled(16 * 640, 0.0f32)
+    let _ = s.push(audio)
+    let _ = s.finish()
+    let .Ok(t) = Transcription.new(m, "en", DEFAULT_BEAM) else {
+        assert false
+        return
+    }
+    t.push(audio)
+    t.finish()
+    assert t.next().is_some()
+}
+@derive(Copy) pub struct Options { pub beam: u64, pub decode_rtf: f32, pub low_cpu: bool }
+pub fn Options.default() -> Options { Options { beam: DEFAULT_BEAM, decode_rtf: 0.1f32, low_cpu: false } }
+
+test "public Models Session and Transcription load synthetic files" {
+    let files = Files { asr: tinyasr_blood.model.synthetic_tzf_bytes(), vad: tinyasr_blood.vad.synthetic_onnx_bytes() }
+    let .Ok(models) = Models.load(files) else {
+        assert false
+        return
+    }
+    assert models.langs() == ["en"]
+    assert models.chunk_ms() == 40
+    let audio = Vec.filled(16 * 640, 0.0f32)
+    let .Ok(s) = Session.new(models, "en", Options.default()) else {
+        assert false
+        return
+    }
+    let _early = s.push(audio[0..5000])
+    let middle = s.push(audio[5000..])
+    let partial = false
+    for e in middle { if e is .Partial { open, tail } && (!open.is_empty() || !tail.is_empty()) { partial = true } }
+    assert partial
+    let ending = s.finish()
+    let committed = false
+    for e in ending { if e is .Commit(ws) && !ws.is_empty() { committed = true } }
+    assert committed
+    assert s.finish().is_empty()
+    let .Ok(t) = Transcription.new(models, "en", DEFAULT_BEAM) else {
+        assert false
+        return
+    }
+    t.push(audio[0..3000])
+    t.push(audio[3000..])
+    t.finish()
+    let .Some(words) = t.next() else {
+        assert false
+        return
+    }
+    assert !words.is_empty()
+    assert t.next().is_none()
+}
+
+pub struct Session { pub raw: tinyasr_blood.session.Session }
+pub fn Session.new(m: Models, lang: str, options: Options) -> Result<Session, str> {
+    .Ok(Session { raw: tinyasr_blood.session.Session.new(m, lang, options)? })
+}
+pub fn Session.lang(s: Session) -> str { s.raw.lang() }
+pub fn Session.push(mut s: Session, pcm: [f32]) -> Vec<Event> { s.raw.push(pcm) }
+pub fn Session.finish(mut s: Session) -> Vec<Event> { s.raw.finish() }
+pub fn Session.set_context(mut s: Session, sources: [tinyasr_blood.context.Source], score: f32) { s.raw.set_context(sources, score) }
+pub fn Session.set_context_phrases(mut s: Session, phrases: [str], score: f32) { s.raw.set_context_phrases(phrases, score) }
+
+pub struct Transcription { pub raw: tinyasr_blood.file.Transcription }
+pub fn Transcription.new(m: Models, lang: str, beam: u64) -> Result<Transcription, str> {
+    .Ok(Transcription { raw: tinyasr_blood.file.Transcription.new(m, lang, beam)? })
+}
+pub fn Transcription.lang(t: Transcription) -> str { t.raw.lang() }
+pub fn Transcription.duration(t: Transcription) -> f32 { t.raw.duration() }
+pub fn Transcription.position(t: Transcription) -> f32 { t.raw.position() }
+pub fn Transcription.push(mut t: Transcription, pcm: [f32]) { t.raw.push(pcm) }
+pub fn Transcription.finish(mut t: Transcription) { t.raw.finish() }
+pub fn Transcription.next(mut t: Transcription) -> Option<Vec<Word>> { t.raw.next() }
+pub fn Transcription.set_context(mut t: Transcription, sources: [tinyasr_blood.context.Source], score: f32) { t.raw.set_context(sources, score) }
+pub fn Transcription.set_context_phrases(mut t: Transcription, phrases: [str], score: f32) { t.raw.set_context_phrases(phrases, score) }
+
+test "Model and Models load files through Fs" {
+    provide { std.sys.MemFs } {
+        let asr = tinyasr_blood.model.synthetic_tzf_bytes()
+        let vad = tinyasr_blood.vad.synthetic_onnx_bytes()
+        std.sys.Fs.write("/asr.tzf", asr)?
+        std.sys.Fs.write("/vad.onnx", vad)?
+        assert tinyasr_blood.model.Model.from_file("/asr.tzf").is_ok()
+        assert Models.load_file("/asr.tzf", "/vad.onnx").is_ok()
+        assert Models.load_file("/missing.tzf", "/vad.onnx").is_err()
+        assert Models.load_file("/asr.tzf", "/missing.onnx").is_err()
+    }
+}

@@ -1,0 +1,217 @@
+namespace tinyasr_blood.fbank
+
+pub const BINS: u64 = 80
+priv const LEN: u64 = 400
+priv const SHIFT: u64 = 160
+priv const FFT: u64 = 512
+priv const HALF: u64 = 256
+
+priv struct Mel { first: u64, weights: Vec<f32> }
+
+pub struct Fbank {
+    priv window: Vec<f32>
+    priv mel: Vec<Mel>
+    priv tw: Vec<(f32, f32)>
+}
+
+priv fn mel_scale(f: f64) -> f64 { 1127.0f64 * std.f64.ln(1.0f64 + f / 700.0f64) }
+
+pub fn Fbank.new() -> Fbank {
+    let window = Vec.new<f32>()
+    for i in 0..LEN {
+        let angle = std.f64.TAU * i.to_f64() / (LEN - 1).to_f64()
+        window.push(std.f64.pow(0.5f64 - 0.5f64 * std.f64.cos(angle), 0.85f64).to_f32())
+    }
+    let lo = mel_scale(20.0f64)
+    let delta = (mel_scale(7600.0f64) - lo) / (BINS + 1).to_f64()
+    let mel = Vec.new<Mel>()
+    for bin in 0..BINS {
+        let left = lo + bin.to_f64() * delta
+        let center = left + delta
+        let right = center + delta
+        let first = HALF
+        let weights = Vec.new<f32>()
+        for k in 0..HALF {
+            let m = mel_scale(k.to_f64() * 16000.0f64 / FFT.to_f64())
+            if m > left && m < right {
+                if first == HALF { first = k }
+                weights.push((if m <= center { (m - left) / (center - left) } else { (right - m) / (right - center) }).to_f32())
+            }
+        }
+        mel.push(Mel { first, weights })
+    }
+    let tw = Vec.new<(f32, f32)>()
+    for k in 0..HALF {
+        let a = -std.f64.TAU * k.to_f64() / FFT.to_f64()
+        tw.push((std.f64.cos(a).to_f32(), std.f64.sin(a).to_f32()))
+    }
+    Fbank { window, mel, tw }
+}
+
+pub fn Fbank.num_frames(n: u64) -> u64 { (n + SHIFT / 2) / SHIFT }
+pub fn Fbank.num_ready(n: u64) -> u64 { if n < 280 { 0 } else { (n - 280) / SHIFT + 1 } }
+
+priv fn Fbank.fft_half(f: Fbank, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let j = 0u64
+    for i in 1..HALF {
+        let bit = HALF >> 1
+        while j & bit != 0 {
+            j ^= bit
+            bit >>= 1
+        }
+        j |= bit
+        if i < j {
+            let x = re[i]
+            re[i] = re[j]
+            re[j] = x
+            let y = im[i]
+            im[i] = im[j]
+            im[j] = y
+        }
+    }
+    let len = 2u64
+    while len <= HALF {
+        let step = FFT / len
+        let s = 0u64
+        while s < HALF {
+            for k in 0..len / 2 {
+                let (c, d) = f.tw[k * step]
+                let a = s + k
+                let b = a + len / 2
+                let xr = re[b] * c - im[b] * d
+                let xi = re[b] * d + im[b] * c
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] += xr
+                im[a] += xi
+            }
+            s += len
+        }
+        len *= 2
+    }
+}
+
+// Frame i uses the same reflected edge convention as kaldi-native-fbank.
+pub fn Fbank.frame(f: Fbank, x: [f32], off: u64, i: u64, mut out: [f32]) {
+    assert out.len() == BINS && off + x.len() > 0
+    let n = (off + x.len()).to_i64()
+    let start = (i * SHIFT).to_i64() - 120
+    let w = Vec.filled(LEN, 0.0f32)
+    for j in 0..LEN {
+        let s = start + j.to_i64()
+        while s < 0 || s >= n { s = if s < 0 { -s - 1 } else { 2 * n - 1 - s } }
+        assert s >= off.to_i64() && s < n
+        w[j] = x[(s - off.to_i64()).to_u64()]
+    }
+    let mean = 0.0f32
+    for v in w { mean += v }
+    mean /= LEN.to_f32()
+    for j in 0..LEN { w[j] -= mean }
+    let j = LEN - 1
+    while j > 0 {
+        w[j] -= 0.97f32 * w[j - 1]
+        j -= 1
+    }
+    w[0] -= 0.97f32 * w[0]
+    let re = Vec.filled(HALF, 0.0f32)
+    let im = Vec.filled(HALF, 0.0f32)
+    for k in 0..LEN / 2 {
+        re[k] = w[2 * k] * f.window[2 * k]
+        im[k] = w[2 * k + 1] * f.window[2 * k + 1]
+    }
+    f.fft_half(mut re, mut im)
+    let power = Vec.filled(HALF, 0.0f32)
+    let dc = re[0] + im[0]
+    power[0] = dc * dc
+    for k in 1..HALF / 2 {
+        let nk = HALF - k
+        let zr = re[k]
+        let zi = im[k]
+        let znr = re[nk]
+        let zni = im[nk]
+        let er = 0.5f32 * (zr + znr)
+        let ei = 0.5f32 * (zi - zni)
+        let orr = 0.5f32 * (zi + zni)
+        let oi = 0.5f32 * (znr - zr)
+        let (c, s) = f.tw[k]
+        let tr = orr * c - oi * s
+        let ti = orr * s + oi * c
+        let ar = er + tr
+        let ai = ei + ti
+        let br = er - tr
+        let bi = ti - ei
+        power[k] = ar * ar + ai * ai
+        power[nk] = br * br + bi * bi
+    }
+    let q = HALF / 2
+    power[q] = re[q] * re[q] + im[q] * im[q]
+    for b in 0..BINS {
+        let m = f.mel[b]
+        let e = 0.0f32
+        for k in 0..m.weights.len() { e += m.weights[k] * power[m.first + k] }
+        out[b] = std.f32.ln(std.f32.max(e, std.f32.EPSILON))
+    }
+}
+
+pub fn Fbank.frames_at(f: Fbank, x: [f32], off: u64, lo: u64, hi: u64) -> Vec<f32> {
+    assert hi >= lo
+    let out = Vec.filled((hi - lo) * BINS, 0.0f32)
+    for i in lo..hi { f.frame(x, off, i, mut out[(i - lo) * BINS..(i - lo + 1) * BINS]) }
+    out
+}
+
+pub fn Fbank.frames(f: Fbank, x: [f32], lo: u64, hi: u64) -> Vec<f32> { f.frames_at(x, 0, lo, hi) }
+
+test "frame counts match streaming boundaries" {
+    assert Fbank.num_frames(0) == 0
+    assert Fbank.num_frames(80) == 1
+    assert Fbank.num_ready(279) == 0
+    assert Fbank.num_ready(280) == 1
+    assert Fbank.num_ready(440) == 2
+}
+
+test "silence reaches log epsilon in every mel bin" {
+    let f = Fbank.new()
+    let x = Vec.filled(512, 0.0f32)
+    let out = f.frames(x, 0, 2)
+    assert out.len() == 160
+    for v in out { assert v == std.f32.ln(std.f32.EPSILON) }
+}
+
+test "streaming offset agrees with complete signal" {
+    let f = Fbank.new()
+    let x = Vec.filled(800, 0.0f32)
+    for i in 0..x.len() { x[i] = std.f32.sin(std.f32.TAU * i.to_f32() / 40.0f32) }
+    let full = Vec.filled(BINS, 0.0f32)
+    let streamed = Vec.filled(BINS, 0.0f32)
+    f.frame(x, 0, 2, mut full)
+    f.frame(x[200..], 200, 2, mut streamed)
+    for i in 0..BINS { assert std.f32.abs(full[i] - streamed[i]) < 0.0001f32 }
+    assert full[0] > std.f32.ln(std.f32.EPSILON)
+}
+
+test "half FFT matches direct complex spectrum" {
+    let f = Fbank.new()
+    let re = Vec.filled(HALF, 0.0f32)
+    let im = Vec.filled(HALF, 0.0f32)
+    for n in 0..HALF {
+        re[n] = (n % 11).to_f32() * 0.1f32
+        im[n] = (n % 7).to_f32() * -0.05f32
+    }
+    let original_re = re.clone()
+    let original_im = im.clone()
+    f.fft_half(mut re, mut im)
+    for k in [0u64, 1u64, 17u64, 127u64, 255u64] {
+        let want_re = 0.0f64
+        let want_im = 0.0f64
+        for n in 0..HALF {
+            let phase = -std.f64.TAU * k.to_f64() * n.to_f64() / HALF.to_f64()
+            let c = std.f64.cos(phase)
+            let s = std.f64.sin(phase)
+            want_re += original_re[n].to_f64() * c - original_im[n].to_f64() * s
+            want_im += original_re[n].to_f64() * s + original_im[n].to_f64() * c
+        }
+        assert std.f64.abs(re[k].to_f64() - want_re) < 0.0001f64
+        assert std.f64.abs(im[k].to_f64() - want_im) < 0.0001f64
+    }
+}

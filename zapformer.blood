@@ -1,0 +1,530 @@
+namespace tinyasr_blood.zapformer
+
+pub const NUM_FREQS: u64 = 64
+
+priv fn softplus(x: f32) -> f32 {
+    std.f32.max(x, 0.0f32) + std.f32.ln(1.0f32 + std.f32.exp(-std.f32.abs(x)))
+}
+
+priv fn swash_one(x: f32) -> f32 { 0.25f32 * softplus(4.0f32 * x - 1.0f32) - 0.08f32 * x - 0.07831542f32 }
+
+pub fn swash(x: [f32]) -> Vec<f32> {
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() { out[i] = swash_one(x[i]) }
+    out
+}
+
+@derive(Copy)
+pub struct RmsNorm {
+    pub scale: f32
+    pub eps2: f32
+}
+
+pub fn rms_norm(x: [f32], d: u64, norm: RmsNorm) -> Vec<f32> {
+    assert d > 0 && x.len() % d == 0
+    let out = x.to_vec()
+    for row in 0..out.len() / d {
+        let sq = 0.0f32
+        for c in 0..d { sq += out[row * d + c] * out[row * d + c] }
+        let mul = norm.scale / std.f32.sqrt(sq / d.to_f32() + norm.eps2)
+        for c in 0..d { out[row * d + c] *= mul }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct CausalSeqNorm {
+    pub scale: f32
+    pub offset: f32
+    pub ballast_frames: f32
+    pub ballast_sum: f32
+}
+
+pub fn causal_seq_norm(x: [f32], d: u64, norm: CausalSeqNorm) -> Vec<f32> {
+    assert d > 0 && x.len() % d == 0
+    let out = x.to_vec()
+    let run = norm.ballast_sum
+    for row in 0..out.len() / d {
+        let sq = 0.0f32
+        for c in 0..d { sq += out[row * d + c] * out[row * d + c] }
+        run += sq / d.to_f32()
+        let length = norm.ballast_frames + (row + 1).to_f32()
+        let mul = norm.scale * std.f32.sqrt(length / std.f32.max(run, 1e-12f32)) + norm.offset
+        for c in 0..d { out[row * d + c] *= mul }
+    }
+    out
+}
+
+// Each lag stores 64 real components followed by 64 imaginary components.
+pub fn angular_freq_basis(t: u64) -> Vec<f32> {
+    assert t > 0
+    let low = 0.001f64
+    let lo = std.f64.ln(low)
+    let hi = std.f64.ln(1.0f64 + low)
+    let freqs = Vec.filled(NUM_FREQS, 0.0f64)
+    for k in 1..NUM_FREQS {
+        let a = lo + (hi - lo) * k.to_f64() / (NUM_FREQS - 1).to_f64()
+        freqs[k] = std.f64.PI * (std.f64.exp(a) - low)
+    }
+    let wl = Vec.filled(NUM_FREQS, 0.0f64)
+    let wr = Vec.filled(NUM_FREQS, 0.0f64)
+    let sf = Vec.filled(NUM_FREQS, 0.0f64)
+    for k in 0..NUM_FREQS {
+        wl[k] = if k == 0 { freqs[1] - freqs[0] } else { freqs[k] - freqs[k - 1] }
+        wr[k] = if k + 1 == NUM_FREQS { freqs[NUM_FREQS - 1] - freqs[NUM_FREQS - 2] } else { freqs[k + 1] - freqs[k] }
+        sf[k] = 0.5f64 * (wl[k] + wr[k])
+    }
+    let nf2 = 2 * NUM_FREQS
+    let out = Vec.filled((2 * t - 1) * nf2, 0.0f32)
+    let zero = t - 1
+    for k in 0..NUM_FREQS { out[zero * nf2 + k] = 1.0f32 }
+    for d in 1..t {
+        let dt = d.to_f64()
+        let t2 = dt * dt
+        let pos = (zero + d) * nf2
+        let neg = (zero - d) * nf2
+        for k in 0..NUM_FREQS {
+            let a = freqs[k] * dt
+            let ar = (freqs[k] - wr[k]) * dt
+            let al = (freqs[k] + wl[k]) * dt
+            let re = ((std.f64.cos(a) - std.f64.cos(ar)) / (wr[k] * t2) + (std.f64.cos(a) - std.f64.cos(al)) / (wl[k] * t2)) / sf[k]
+            let im = ((std.f64.sin(a) - std.f64.sin(ar)) / (wr[k] * t2) + (std.f64.sin(a) - std.f64.sin(al)) / (wl[k] * t2)) / sf[k]
+            out[pos + k] = re.to_f32()
+            out[pos + NUM_FREQS + k] = im.to_f32()
+            out[neg + k] = re.to_f32()
+            out[neg + NUM_FREQS + k] = -im.to_f32()
+        }
+    }
+    out
+}
+
+test "Zapformer activation and norms" {
+    let s = swash([0.0f32])
+    assert s[0] > -0.01f32 && s[0] < 0.01f32
+    assert rms_norm([3.0f32, 4.0f32], 2, RmsNorm { scale: 1.0f32, eps2: 0.0f32 })[0] > 0.84f32
+    let n = causal_seq_norm([2.0f32, 2.0f32, 4.0f32, 4.0f32], 2, CausalSeqNorm { scale: 1.0f32, offset: 0.0f32, ballast_frames: 0.0f32, ballast_sum: 0.0f32 })
+    assert n[0] == 1.0f32 && n[1] == 1.0f32
+    assert n[2] > 1.0f32 && n[2] < 1.27f32
+}
+
+test "angular basis has exact lag symmetry" {
+    let b = angular_freq_basis(3)
+    assert b.len() == 5 * 128
+    assert b[2 * 128] == 1.0f32
+    assert b[2 * 128 + 64] == 0.0f32
+    for k in 0..64u64 {
+        assert b[128 + k] == b[3 * 128 + k]
+        assert b[128 + 64 + k] == -b[3 * 128 + 64 + k]
+    }
+}
+
+priv fn transpose(x: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    assert x.len() == rows * cols
+    let out = Vec.filled(x.len(), 0.0f32)
+    for r in 0..rows { for c in 0..cols { out[c * rows + r] = x[r * cols + c] } }
+    out
+}
+
+pub fn RmsNorm.load(mut w: tinyasr_blood.model.Tensors, p: str) -> Result<RmsNorm, str> {
+    let scale = w.scalar("${p}.scale")?
+    let eps = w.scalar("${p}.eps")?
+    if !std.f32.is_finite(scale) || !std.f32.is_finite(eps) { return .Err(tinyasr_blood.model.SHAPE) }
+    .Ok(RmsNorm { scale, eps2: std.f32.max(eps * eps, 1e-12f32) })
+}
+
+pub fn CausalSeqNorm.load(mut w: tinyasr_blood.model.Tensors, p: str) -> Result<CausalSeqNorm, str> {
+    let scale = w.scalar("${p}.scale")?
+    let offset = w.scalar("${p}.offset")?
+    let rms = w.scalar("${p}.ballast_rms")?
+    let raw = w.scalar("${p}.ballast_frames")?
+    if !std.f32.is_finite(scale) || !std.f32.is_finite(offset) || !std.f32.is_finite(rms) || !std.f32.is_finite(raw) { return .Err(tinyasr_blood.model.SHAPE) }
+    let frames = 100.0f32 * std.f32.abs(raw)
+    .Ok(CausalSeqNorm { scale, offset, ballast_frames: frames, ballast_sum: frames * rms * rms })
+}
+
+pub struct ZapFfn {
+    pub in_proj: tinyasr_blood.kernels.Linear
+    pub out_proj: tinyasr_blood.kernels.Linear
+}
+
+pub fn ZapFfn.load(mut w: tinyasr_blood.model.Tensors, p: str, dim: u64) -> Result<ZapFfn, str> {
+    let a = w.linear("${p}.in_proj", true, .None, dim)?
+    let b = w.linear("${p}.out_proj", true, .Some(dim), a.n())?
+    .Ok(ZapFfn { in_proj: a, out_proj: b })
+}
+
+pub fn ZapFfn.forward(f: ZapFfn, x: [f32], t: u64) -> Vec<f32> {
+    let h = f.in_proj.apply(x, t)
+    for i in 0..h.len() { h[i] = tinyasr_blood.kernels.silu(h[i]) }
+    f.out_proj.apply(h, t)
+}
+
+pub struct ZapConv {
+    pub in_proj: tinyasr_blood.kernels.Linear
+    pub dw_w: Vec<f32>
+    pub wm_w: Vec<f32>
+    pub out_proj: tinyasr_blood.kernels.Linear
+    pub dim: u64
+    pub kernel: u64
+}
+
+pub fn ZapConv.load(mut w: tinyasr_blood.model.Tensors, p: str, dim: u64, kernel: u64) -> Result<ZapConv, str> {
+    if kernel == 0 { return .Err(tinyasr_blood.model.SHAPE) }
+    .Ok(ZapConv {
+        in_proj: w.linear("${p}.in_proj", true, .Some(2 * dim), dim)?,
+        dw_w: transpose(w.vec("${p}.depthwise_conv.weight", dim * kernel)?, dim, kernel),
+        wm_w: w.vec("${p}.weighted_mean.weights", dim)?,
+        out_proj: w.linear("${p}.out_proj", true, .Some(dim), dim)?,
+        dim, kernel
+    })
+}
+
+pub fn ZapConv.forward(c: ZapConv, x: [f32], t: u64) -> Vec<f32> {
+    let d = c.dim
+    assert x.len() == t * d
+    let xs = x.to_vec()
+    for i in 0..xs.len() { xs[i] *= 3.0f32 }
+    let xy = c.in_proj.apply(xs, t)
+    let xp = Vec.filled(t * d, 0.0f32)
+    let gate = Vec.filled(t * d, 0.0f32)
+    for i in 0..t { for j in 0..d {
+        xp[i * d + j] = xy[i * 2 * d + j]
+        gate[i * d + j] = tinyasr_blood.kernels.sigmoid(xy[i * 2 * d + d + j])
+    } }
+    let h = Vec.filled(t * d, 0.0f32)
+    let sum = Vec.filled(d, 0.0f32)
+    for i in 0..t {
+        for ch in 0..d {
+            sum[ch] += xp[i * d + ch]
+            let v = 0.0f32
+            for tap in 0..c.kernel {
+                if i + tap >= c.kernel - 1 { v += c.dw_w[tap * d + ch] * xp[(i + tap - (c.kernel - 1)) * d + ch] }
+            }
+            h[i * d + ch] = tinyasr_blood.kernels.silu((v + sum[ch] / (i + 1).to_f32() * c.wm_w[ch]) * gate[i * d + ch])
+        }
+    }
+    c.out_proj.apply(h, t)
+}
+
+pub struct ZapAttn {
+    pub in_norm: RmsNorm
+    pub qkp_in_proj: tinyasr_blood.kernels.Linear
+    pub rel_w: Vec<f32>
+    pub vg_in_proj: tinyasr_blood.kernels.Linear
+    pub wm_w: Vec<f32>
+    pub out_proj: tinyasr_blood.kernels.Linear
+    pub heads: u64
+    pub qd: u64
+    pub pd: u64
+    pub vd: u64
+}
+
+pub fn ZapAttn.load(mut w: tinyasr_blood.model.Tensors, p: str, dim: u64, heads: u64, qd: u64, pd: u64, vd: u64) -> Result<ZapAttn, str> {
+    .Ok(ZapAttn {
+        in_norm: RmsNorm.load(mut w, "${p}.in_norm")?,
+        qkp_in_proj: w.linear("${p}.qkp_in_proj", true, .Some(heads * (2 * qd + pd)), dim)?,
+        rel_w: w.vec("${p}.rel_pos.weight", heads * pd * 128)?,
+        vg_in_proj: w.linear("${p}.vg_in_proj", true, .Some(3 * heads * vd), dim)?,
+        wm_w: w.vec("${p}.weighted_mean.weights", heads * vd)?,
+        out_proj: w.linear("${p}.out_proj", true, .Some(dim), heads * vd)?,
+        heads, qd, pd, vd
+    })
+}
+
+pub fn ZapAttn.forward(a: ZapAttn, xq: [f32], xv: [f32], t: u64, dim: u64, basis: [f32], chunk: u64, left_chunks: u64) -> Vec<f32> {
+    assert t > 0 && xq.len() == t * dim && xv.len() == t * dim && basis.len() == (2 * t - 1) * 128
+    let h = a.heads
+    let qdim = h * a.qd
+    let vdim = h * a.vd
+    let qstride = 2 * qdim + h * a.pd
+    let qkp = a.qkp_in_proj.apply(rms_norm(xq, dim, a.in_norm), t)
+    let vg = a.vg_in_proj.apply(xv, t)
+    let values = Vec.filled(t * vdim, 0.0f32)
+    let out_gate = Vec.filled(t * vdim, 0.0f32)
+    let wm = Vec.filled(t * vdim, 0.0f32)
+    let sum = Vec.filled(vdim, 0.0f32)
+    for i in 0..t { for c in 0..vdim {
+        let v = vg[i * 3 * vdim + c] * tinyasr_blood.kernels.sigmoid(vg[i * 3 * vdim + vdim + c])
+        values[i * vdim + c] = v
+        out_gate[i * vdim + c] = tinyasr_blood.kernels.sigmoid(vg[i * 3 * vdim + 2 * vdim + c])
+        sum[c] += v
+        wm[i * vdim + c] = sum[c] / (i + 1).to_f32() * a.wm_w[c]
+    } }
+    let rel = tinyasr_blood.kernels.gemm(a.rel_w, h * a.pd, basis, 2 * t - 1, 128, .None)
+    let out = Vec.filled(t * vdim, 0.0f32)
+    for head in 0..h {
+        for i in 0..t {
+            let scores = Vec.filled(t, 0.0f32)
+            for j in 0..t {
+                let s = 0.0f32
+                for c in 0..a.qd {
+                    s += qkp[i * qstride + head * a.qd + c] / std.f32.sqrt(a.qd.to_f32()) * qkp[j * qstride + qdim + head * a.qd + c]
+                }
+                let lag = t - 1 - i + j
+                for c in 0..a.pd { s += qkp[i * qstride + 2 * qdim + head * a.pd + c] * rel[(head * a.pd + c) * (2 * t - 1) + lag] }
+                if chunk > 0 {
+                    let lo_chunk = if i / chunk > left_chunks { i / chunk - left_chunks } else { 0 }
+                    if j < lo_chunk * chunk || j >= std.num.min((i / chunk + 1) * chunk, t) { s = -1000.0f32 }
+                }
+                scores[j] = s
+            }
+            let probs = tinyasr_blood.kernels.softmax(scores)
+            for j in 0..t { for c in 0..a.vd {
+                out[i * vdim + head * a.vd + c] += probs[j] * values[j * vdim + head * a.vd + c]
+            } }
+        }
+    }
+    for i in 0..out.len() { out[i] = (out[i] + wm[i]) * out_gate[i] }
+    a.out_proj.apply(out, t)
+}
+
+pub struct ZapLayer {
+    pub ff1: ZapFfn
+    pub attn: ZapAttn
+    pub conv: Option<ZapConv>
+    pub ff2: Option<ZapFfn>
+    pub norm: CausalSeqNorm
+}
+
+pub fn ZapLayer.forward(l: ZapLayer, mut x: [f32], t: u64, dim: u64, basis: [f32], chunk: u64, left_chunks: u64) {
+    let orig = x.to_vec()
+    let ff = l.ff1.forward(x, t)
+    for i in 0..x.len() { x[i] += ff[i] }
+    let att = l.attn.forward(orig, x, t, dim, basis, chunk, left_chunks)
+    for i in 0..x.len() { x[i] += att[i] }
+    if l.conv is .Some(c) {
+        let cv = c.forward(x, t)
+        for i in 0..x.len() { x[i] += cv[i] }
+        if l.ff2 is .Some(f) {
+            let f2 = f.forward(x, t)
+            for i in 0..x.len() { x[i] += f2[i] }
+        }
+    }
+    for i in 0..x.len() { x[i] = orig[i] + 0.25f32 * (x[i] - orig[i]) }
+    let y = causal_seq_norm(x, dim, l.norm)
+    for i in 0..x.len() { x[i] = std.num.clamp(y[i], -5.0f32, 5.0f32) }
+}
+
+pub struct ZapStack {
+    pub ds: u64
+    pub dim: u64
+    pub proj: tinyasr_blood.kernels.Linear
+    pub proj_t: tinyasr_blood.kernels.Linear
+    pub input_scale: f32
+    pub residual_scales: Vec<f32>
+    pub layers: Vec<ZapLayer>
+}
+
+pub fn ZapStack.forward(s: ZapStack, mut full: [f32], tpad: u64, d0: u64, chunk: u64, left_chunks: u64) {
+    assert s.ds > 0 && tpad % s.ds == 0 && full.len() == tpad * d0 && s.residual_scales.len() == s.layers.len() + 1
+    let t = tpad / s.ds
+    let src = s.proj.apply(full, t)
+    let bypass = Vec.filled(t * s.dim, 0.0f32)
+    for i in 0..src.len() { bypass[i] = s.residual_scales[0] * src[i]; src[i] *= s.input_scale }
+    let basis = angular_freq_basis(t)
+    let chunk_s = if chunk >= s.ds { chunk / s.ds } else { 0 }
+    for i in 0..s.layers.len() {
+        s.layers[i].forward(mut src, t, s.dim, basis, chunk_s, left_chunks)
+        for j in 0..src.len() { bypass[j] += s.residual_scales[i + 1] * src[j] }
+    }
+    let delta = s.proj_t.apply(bypass, t)
+    for i in 0..full.len() { full[i] += delta[i] }
+}
+
+pub const FW: u64 = 19
+pub const C3: u64 = 128
+
+pub struct ZapEmbed {
+    pub c0: tinyasr_blood.kernels.Linear
+    pub c1: tinyasr_blood.kernels.Linear
+    pub c2: tinyasr_blood.kernels.Linear
+    pub dw_w: Vec<f32>
+    pub dw_b: Vec<f32>
+    pub pw1: tinyasr_blood.kernels.Linear
+    pub pw2: tinyasr_blood.kernels.Linear
+    pub out: tinyasr_blood.kernels.Linear
+}
+
+pub fn ZapEmbed.load(mut w: tinyasr_blood.model.Tensors, d0: u64) -> Result<ZapEmbed, str> {
+    let (dims, data) = w.take("encoder_embed.out.weight")?
+    if dims.is_empty() || dims[0] != d0 { return .Err(tinyasr_blood.model.SHAPE) }
+    let cols = 1u64
+    for i in 1..dims.len() { cols *= dims[i] }
+    if cols != FW * C3 { return .Err(tinyasr_blood.model.SHAPE) }
+    let raw = (move data).f32s(dims)
+    let ordered = Vec.filled(d0 * cols, 0.0f32)
+    for r in 0..d0 { for p in 0..cols { ordered[r * cols + p] = raw[r * cols + (p % C3) * FW + p / C3] } }
+    let pw1 = w.linear("encoder_embed.convnext.pointwise_conv1", true, .None, C3)?
+    let pw2 = w.linear("encoder_embed.convnext.pointwise_conv2", true, .Some(C3), pw1.n())?
+    .Ok(ZapEmbed {
+        c0: w.conv_linear("encoder_embed.conv.0", 16, 1)?,
+        c1: w.conv_linear("encoder_embed.conv.3", 64, 16)?,
+        c2: w.conv_linear("encoder_embed.conv.5", C3, 64)?,
+        dw_w: transpose(w.vec("encoder_embed.convnext.depthwise_conv.weight", C3 * 49)?, C3, 49),
+        dw_b: w.vec("encoder_embed.convnext.depthwise_conv.bias", C3)?,
+        pw1, pw2,
+        out: tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(ordered, d0, cols)), b: .Some(w.vec("encoder_embed.out.bias", d0)?) }
+    })
+}
+
+// Input and output rows are time, frequency, channel. Padding is only in frequency.
+priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, lin: tinyasr_blood.kernels.Linear, st: u64, sf: u64, pf: u64, time_pad: u64) -> (Vec<f32>, u64, u64) {
+    assert t >= 3 && f + 2 * pf >= 3 && x.len() == t * f * cin
+    let to = (t - 3) / st + 1
+    let fo = (f + 2 * pf - 3) / sf + 1
+    let col = Vec.filled(to * fo * 9 * cin, 0.0f32)
+    for i in 0..to { for j in 0..fo { for a in 0..3u64 { for b in 0..3u64 {
+        let ff = (j * sf + b).to_i64() - pf.to_i64()
+        if ff >= 0 && ff < f.to_i64() {
+            for ch in 0..cin { col[((i * fo + j) * 9 + a * 3 + b) * cin + ch] = x[((i * st + a) * f + ff.to_u64()) * cin + ch] }
+        }
+    } } } }
+    let y = lin.apply(col, to * fo)
+    let n = lin.n()
+    let padded = Vec.filled((to + 2 * time_pad) * fo * n, 0.0f32)
+    for i in 0..y.len() { padded[time_pad * fo * n + i] = swash_one(y[i]) }
+    (padded, to, fo)
+}
+
+pub fn ZapEmbed.forward(e: ZapEmbed, feats: [f32], t: u64) -> (Vec<f32>, u64) {
+    assert t >= 7 && feats.len() >= t * 80
+    let (x0, t0, f0) = conv3(feats, t, 80, 1, e.c0, 1, 1, 1, 0)
+    let (x1, t1, f1) = conv3(x0, t0, f0, 16, e.c1, 2, 2, 0, 0)
+    let (rows, tc, f2) = conv3(x1, t1, f1, 64, e.c2, 1, 2, 0, 3)
+    assert f2 == FW
+    let y = Vec.filled(tc * FW * C3, 0.0f32)
+    for i in 0..tc { for f in 0..FW { for ch in 0..C3 {
+        let v = e.dw_b[ch]
+        for dt in 0..7u64 { for df in 0..7u64 {
+            let ff = (f + df).to_i64() - 3
+            if ff >= 0 && ff < FW.to_i64() { v += e.dw_w[(dt * 7 + df) * C3 + ch] * rows[((i + dt) * FW + ff.to_u64()) * C3 + ch] }
+        } }
+        y[(i * FW + f) * C3 + ch] = v
+    } } }
+    let h = e.pw1.apply(y, tc * FW)
+    for i in 0..h.len() { h[i] = swash_one(h[i]) }
+    let z = e.pw2.apply(h, tc * FW)
+    for i in 0..z.len() { z[i] += rows[3 * FW * C3 + i] }
+    let out = e.out.apply(z, tc)
+    for i in 0..out.len() { out[i] *= 0.15f32 }
+    (out, tc)
+}
+
+pub struct ZapEncoder {
+    pub embed: ZapEmbed
+    pub stacks: Vec<ZapStack>
+    pub out_norm: RmsNorm
+    pub d0: u64
+    pub enc_dim: u64
+    pub ds_max: u64
+    pub out_ds: u64
+}
+
+pub fn ZapEncoder.load(mut w: tinyasr_blood.model.Tensors) -> Result<ZapEncoder, str> {
+    let ns = w.setting("n_stacks", 1, 16)?
+    let d0 = w.setting("encoder_dim.0", 4, 4096)?
+    let out_ds = if w.cfg.contains("output_downsampling_factor") { w.setting("output_downsampling_factor", 1, 16)? } else { 2u64 }
+    let stacks: Vec<ZapStack> = []
+    let ds_max = 1u64
+    for si in 0..ns {
+        let dim = w.setting("encoder_dim.${si}", 4, 4096)?
+        let nl = w.setting("num_encoder_layers.${si}", 1, 64)?
+        let ds = w.setting("downsampling_factor.${si}", 1, 64)?
+        let heads = w.setting("num_heads.${si}", 1, 64)?
+        let qd = w.setting("query_head_dim.${si}", 1, 1024)?
+        let vd = w.setting("value_head_dim.${si}", 1, 1024)?
+        let pd = w.setting("pos_head_dim.${si}", 1, 1024)?
+        let kernel = w.setting("cnn_module_kernel.${si}", 0, 255)?
+        ds_max = std.num.max(ds_max, ds)
+        let base = "encoder.encoders.${si}"
+        let full = d0 * ds
+        let (dims, data) = w.take("${base}.proj.weight")?
+        if dims.is_empty() || dims[0] != dim { return .Err(tinyasr_blood.model.SHAPE) }
+        let cols = 1u64
+        for i in 1..dims.len() { cols *= dims[i] }
+        if cols != full { return .Err(tinyasr_blood.model.SHAPE) }
+        let raw = (move data).f32s(dims)
+        let proj = tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(raw, dim, full)), b: .None }
+        let proj_t = tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(transpose(raw, dim, full), full, dim)), b: .None }
+        let input_scale = w.scalar("${base}.input_scale")?
+        if !std.f32.is_finite(input_scale) { return .Err(tinyasr_blood.model.SHAPE) }
+        let residual_scales = w.vec("${base}.residual_scales", nl + 1)?
+        let layers: Vec<ZapLayer> = []
+        for li in 0..nl {
+            let p = "${base}.layers.${li}"
+            let ff1 = ZapFfn.load(mut w, "${p}.feed_forward1", dim)?
+            let attn = ZapAttn.load(mut w, "${p}.self_attn", dim, heads, qd, pd, vd)?
+            let conv: Option<ZapConv> = if kernel > 0 { .Some(ZapConv.load(mut w, "${p}.conv_module", dim, kernel)?) } else { .None }
+            let ff2: Option<ZapFfn> = if kernel > 0 { .Some(ZapFfn.load(mut w, "${p}.feed_forward2", dim)?) } else { .None }
+            let norm = CausalSeqNorm.load(mut w, "${p}.norm")?
+            layers.push(ZapLayer { ff1, attn, conv, ff2, norm })
+        }
+        stacks.push(ZapStack { ds, dim, proj, proj_t, input_scale, residual_scales, layers })
+    }
+    if ds_max % out_ds != 0 { return .Err(tinyasr_blood.model.SHAPE) }
+    let out_norm = RmsNorm.load(mut w, "encoder.out_norm")?
+    let embed = ZapEmbed.load(mut w, d0)?
+    .Ok(ZapEncoder { embed, stacks, out_norm, d0, enc_dim: d0 * out_ds, ds_max, out_ds })
+}
+
+pub fn ZapEncoder.encode(e: ZapEncoder, feats: [f32], t: u64, lang_vec: [f32], chunk: u64, left_frames: u64) -> (Vec<f32>, u64) {
+    if t < 9 || feats.len() < t * 80 || lang_vec.len() != e.d0 { return ([], 0) }
+    let (out, tc) = e.embed.forward(feats, t)
+    if tc == 0 { return ([], 0) }
+    for i in 0..tc { for c in 0..e.d0 { out[i * e.d0 + c] += lang_vec[c] } }
+    let tpad = ((tc + e.ds_max - 1) / e.ds_max) * e.ds_max
+    let x = Vec.filled(tpad * e.d0, 0.0f32)
+    for i in 0..x.len() { x[i] = if i < out.len() { out[i] } else { out[(tc - 1) * e.d0 + i % e.d0] } }
+    let left_chunks = if chunk > 0 { left_frames / chunk } else { 0 }
+    for stack in e.stacks { stack.forward(mut x, tpad, e.d0, chunk, left_chunks) }
+    let tout = (tc + e.out_ds - 1) / e.out_ds
+    let result = rms_norm(x.slice(0, tout * e.enc_dim), e.enc_dim, e.out_norm)
+    (result, tout)
+}
+
+priv fn test_linear(n: u64, k: u64, w: [f32], b: [f32]) -> tinyasr_blood.kernels.Linear {
+    tinyasr_blood.kernels.Linear { w: tinyasr_blood.kernels.Weight.F32(tinyasr_blood.kernels.pack_rows(w, n, k)), b: .Some(b.to_vec()) }
+}
+
+test "Zapformer feed forward convolution and attention with in-memory weights" {
+    let id = test_linear(2, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32])
+    let ff = ZapFfn { in_proj: id, out_proj: test_linear(2, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32]) }
+    let y = ff.forward([0.0f32, 2.0f32], 1)
+    assert y[0] == 0.0f32 && std.f32.abs(y[1] - 2.0f32 * tinyasr_blood.kernels.sigmoid(2.0f32)) < 0.00001f32
+    let conv = ZapConv {
+        in_proj: test_linear(4, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32]),
+        dw_w: [0.0f32, 0.0f32, 1.0f32, 1.0f32], wm_w: [0.0f32, 0.0f32], out_proj: test_linear(2, 2, [1.0f32, 0.0f32, 0.0f32, 1.0f32], [0.0f32, 0.0f32]), dim: 2, kernel: 2
+    }
+    let cv = conv.forward([1.0f32, 2.0f32, 3.0f32, 4.0f32], 2)
+    assert cv.len() == 4 && cv[0] > 0.8f32 && cv[2] > cv[0]
+    let att = ZapAttn {
+        in_norm: RmsNorm { scale: 1.0f32, eps2: 1.0f32 },
+        qkp_in_proj: test_linear(3, 2, Vec.filled(6, 0.0f32), Vec.filled(3, 0.0f32)),
+        rel_w: Vec.filled(128, 0.0f32),
+        vg_in_proj: test_linear(3, 2, Vec.filled(6, 0.0f32), [2.0f32, 0.0f32, 0.0f32]),
+        wm_w: [0.0f32],
+        out_proj: test_linear(2, 1, [1.0f32, 1.0f32], [0.0f32, 0.0f32]),
+        heads: 1, qd: 1, pd: 1, vd: 1
+    }
+    let v = att.forward([0.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 0.0f32], 2, 2, angular_freq_basis(2), 1, 0)
+    for z in v { assert std.f32.abs(z - 0.5f32) < 0.00001f32 }
+}
+
+test "Zapformer encoder synthetic front end and stack" {
+    let z16 = Vec.filled(16, 0.0f32)
+    let z64 = Vec.filled(64, 0.0f32)
+    let z128 = Vec.filled(128, 0.0f32)
+    let e = ZapEmbed {
+        c0: test_linear(16, 9, Vec.filled(144, 0.0f32), z16),
+        c1: test_linear(64, 144, Vec.filled(9216, 0.0f32), z64),
+        c2: test_linear(128, 576, Vec.filled(73728, 0.0f32), z128),
+        dw_w: Vec.filled(6272, 0.0f32), dw_b: Vec.filled(128, 0.0f32),
+        pw1: test_linear(128, 128, Vec.filled(16384, 0.0f32), Vec.filled(128, 0.0f32)),
+        pw2: test_linear(128, 128, Vec.filled(16384, 0.0f32), Vec.filled(128, 0.0f32)),
+        out: test_linear(4, FW * C3, Vec.filled(4 * FW * C3, 0.0f32), [2.0f32, 2.0f32, 2.0f32, 2.0f32])
+    }
+    let encoder = ZapEncoder { embed: e, stacks: [], out_norm: RmsNorm { scale: 1.0f32, eps2: 1e-12f32 }, d0: 4, enc_dim: 4, ds_max: 1, out_ds: 1 }
+    let (out, t) = encoder.encode(Vec.filled(9 * 80, 0.0f32), 9, [0.0f32, 0.0f32, 0.0f32, 0.0f32], 0, 0)
+    assert t == 1 && out.len() == 4
+    for z in out { assert std.f32.abs(z - 1.0f32) < 0.00001f32 }
+}

@@ -1,0 +1,368 @@
+namespace tinyasr_blood.text
+
+pub const EOU_TOKEN: u32 = 12
+
+@derive(Copy) pub struct Token { pub id: u32, pub frame: u64, pub logp: f32 }
+@derive(Copy) pub enum Units { Word, Char, Khmer }
+
+pub struct W {
+    pub w: str
+    pub t: f64
+    pub te: f64
+    pub tw: f64
+    pub lp: f32
+    pub ts: Vec<(u64, f64)>
+    pub join: bool
+}
+
+pub fn words(pieces: [str], tk: [Token], t0: f64) -> Vec<W> {
+    let out = Vec.new<W>()
+    for token in tk {
+        if token.id == EOU_TOKEN { continue }
+        let p = if token.id.to_u64() < pieces.len() { pieces[token.id.to_u64()] } else { "" }
+        let t = t0 + token.frame.to_f64() * 0.04f64
+        if !p.starts_with("▁") && !out.is_empty() {
+            let last = out.len() - 1
+            let offset = out[last].w.len()
+            out[last].ts.push((offset, t))
+            out[last].w.push(p)
+            out[last].te = t
+            for c in p.chars() {
+                if std.text.is_alphanumeric(c) {
+                    out[last].tw = t
+                    break
+                }
+            }
+            out[last].lp = token.logp
+        } else {
+            out.push(W { w: p.replace("▁", ""), t, te: t, tw: t, lp: token.logp, ts: [(0u64, t)], join: false })
+        }
+    }
+    let clean = Vec.new<W>()
+    for w in move out { if !w.w.is_empty() { clean.push(w) } }
+    clean
+}
+
+@derive(Copy) priv struct Ch { offset: u64, code: std.text.Char }
+@derive(Copy) priv struct Cluster { start: u64, end: u64 }
+
+priv fn chars(s: str) -> Vec<Ch> {
+    let out = Vec.new<Ch>()
+    let at = 0u64
+    while at < s.len() {
+        let decoded = std.text.decode_char(s, at)
+        out.push(Ch { offset: at, code: decoded.c })
+        at += decoded.len
+    }
+    out
+}
+
+priv fn wide(c: std.text.Char) -> bool { c >= 0x2e80u32 && std.text.is_alphabetic(c) }
+priv fn khmer(c: std.text.Char) -> bool { c >= 0x1780u32 && c <= 0x17ffu32 }
+priv fn latin(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) && !khmer(c) }
+priv fn opening(c: std.text.Char) -> bool {
+    c == 0xabu32 || c == 0x201cu32 || c == 0x300cu32 || c == 0x300eu32 || c == 0x300au32 || c == 40u32 || c == 0xff08u32 || c == 34u32
+}
+priv fn inner_run_punct(c: std.text.Char) -> bool { c == 46u32 || c == 44u32 || c == 58u32 || c == 39u32 || c == 45u32 || c == 37u32 }
+
+priv fn W.time(w: W, byte: u64) -> f64 {
+    let t = w.t
+    for entry in w.ts { if entry.0 <= byte { t = entry.1 } else { break } }
+    t
+}
+
+priv fn append_clusters(w: W, ch: [Ch], cl: [Cluster], mut out: Vec<W>) {
+    for k in 0..cl.len() {
+        let start = cl[k].start
+        let end = cl[k].end
+        let a = ch[start].offset
+        let b = if end < ch.len() { ch[end].offset } else { w.w.len() }
+        let last = ch[end - 1].offset
+        let t = w.time(a)
+        let te = w.time(last)
+        out.push(W { w: w.w[a..b].clone(), t, te, tw: te, lp: w.lp, ts: [(0u64, t)], join: k > 0 || w.join })
+    }
+}
+
+priv fn char_units(w: W, mut out: Vec<W>) {
+    let ch = chars(w.w)
+    let cl = Vec.new<Cluster>()
+    let a = 0u64
+    for i in 1..=ch.len() {
+        let split = if i == ch.len() { true } else {
+            let c = ch[i].code
+            let p = ch[i - 1].code
+            let run = std.text.is_alphanumeric(c) && !wide(c)
+            !opening(p) && (wide(c) || opening(c) || run && !(std.text.is_alphanumeric(p) && !wide(p) || inner_run_punct(p)))
+        }
+        if split {
+            cl.push(Cluster { start: a, end: i })
+            a = i
+        }
+    }
+    append_clusters(w, ch, cl, mut out)
+}
+
+priv fn contains_char(ch: [Ch], cl: Cluster, code: u32) -> bool {
+    for i in cl.start..cl.end { if ch[i].code == code { return true } }
+    false
+}
+
+priv fn bare(ch: [Ch], cl: Cluster) -> bool {
+    let head = ch[cl.start].code
+    if head < 0x1780u32 || head > 0x17a2u32 { return false }
+    for i in cl.start + 1..cl.end {
+        let c = ch[i].code
+        if !(c >= 0x17c9u32 && c <= 0x17d1u32 || c == 0x17d3u32 || c == 0x17ddu32) { return false }
+    }
+    true
+}
+
+priv fn khmer_units(w: W, mut out: Vec<W>) {
+    let ch = chars(w.w)
+    let cl = Vec.new<Cluster>()
+    let a = 0u64
+    for i in 1..=ch.len() {
+        let split = if i == ch.len() { true } else {
+            let c = ch[i].code
+            let p = ch[i - 1].code
+            p != 0x17d2u32 && (c >= 0x1780u32 && c <= 0x17b3u32 || latin(c) && !(latin(p) || p == 46u32 || p == 44u32 || p == 58u32 || p == 39u32 || p == 45u32) || opening(c))
+        }
+        if split {
+            cl.push(Cluster { start: a, end: i })
+            a = i
+        }
+    }
+    let keep = Vec.filled(cl.len(), true)
+    let fin = Vec.filled(cl.len(), false)
+    for i in 0..cl.len() { fin[i] = contains_char(ch, cl[i], 0x17cbu32) }
+    let i = cl.len()
+    while i > 1 {
+        i -= 1
+        let before_sub = i + 1 < cl.len() && keep[i + 1] && contains_char(ch, cl[i + 1], 0x17d2u32)
+        let own = before_sub && bare(ch, cl[i - 1]) && !contains_char(ch, cl[i], 0x17cbu32)
+        let prev_last = ch[cl[i - 1].end - 1].code
+        if keep[i] && bare(ch, cl[i]) && !own && !fin[i - 1] && khmer(prev_last) && !(prev_last >= 0x17d4u32 && prev_last <= 0x17dcu32) {
+            cl[i - 1].end = cl[i].end
+            fin[i - 1] = true
+            keep[i] = false
+        }
+    }
+    let emitted = 0u64
+    for k in 0..cl.len() {
+        if !keep[k] { continue }
+        let start = cl[k].start
+        let end = cl[k].end
+        let a0 = ch[start].offset
+        let b = if end < ch.len() { ch[end].offset } else { w.w.len() }
+        let t = w.time(a0)
+        let te = w.time(ch[end - 1].offset)
+        out.push(W { w: w.w[a0..b].clone(), t, te, tw: te, lp: w.lp, ts: [(0u64, t)], join: emitted > 0 || w.join })
+        emitted += 1
+    }
+}
+
+pub fn units(move ws: Vec<W>, mode: Units) -> Vec<W> {
+    if mode is .Word { return ws }
+    let out = Vec.new<W>()
+    for w in move ws {
+        let ch = chars(w.w)
+        let split = if mode is .Char {
+            for c in ch { if wide(c.code) { break true } } else { false }
+        } else {
+            for c in ch { if khmer(c.code) { break true } } else { false }
+        }
+        if !split { out.push(w) }
+        else if mode is .Char { char_units(w, mut out) }
+        else { khmer_units(w, mut out) }
+    }
+    out
+}
+
+pub fn is_end(word: str, extra: str) -> bool {
+    let w = if word.ends_with("\"") || word.ends_with("»") { word[0..word.len() - (if word.ends_with("»") { 2u64 } else { 1u64 })] } else { word }
+    for mark in [".", "?", "!", "…", "។", "؟"] { if w.ends_with(mark) { return true } }
+    for c in extra.chars() {
+        let s = ""
+        std.text.push_char(mut s, c)
+        if w.ends_with(s) { return true }
+    }
+    false
+}
+
+pub fn trim_trail(w: str, extra: str) -> str {
+    let end = w.len()
+    let cs = chars(w)
+    let i = cs.len()
+    while i > 0 {
+        let c = cs[i - 1].code
+        let mark = c == 44u32 || c == 59u32 || c == 58u32 || c == 0x2014u32 || c == 0x2013u32 || c == 45u32 || c == 0x60cu32 || c == 0x61bu32
+        let local = for e in extra.chars() { if c == e { break true } } else { false }
+        if !mark && !local { break }
+        end = cs[i - 1].offset
+        i -= 1
+    }
+    w[0..end].clone()
+}
+
+pub fn cap(w: str) -> str {
+    let cs = chars(w)
+    for i in 0..cs.len() {
+        let c = cs[i].code
+        if std.text.is_alphanumeric(c) {
+            if !std.text.is_alphabetic(c) { return w.clone() }
+            let upper = std.text.upper(w[cs[i].offset..cs[i].offset + std.text.decode_char(w, cs[i].offset).len])
+            let out = w[0..cs[i].offset].clone()
+            out.push(upper)
+            let end = if i + 1 < cs.len() { cs[i + 1].offset } else { w.len() }
+            out.push(w[end..])
+            return out
+        }
+    }
+    w.clone()
+}
+
+pub fn norm(w: str) -> str {
+    let out = ""
+    for c in w.chars() { if std.text.is_alphanumeric(c) { std.text.push_char(mut out, std.text.lower_char(c)) } }
+    out
+}
+
+pub fn heard_until(mut w: W, t: f64) { w.tw = std.f64.max(w.tw, t + 0.32f64 - 0.04f64) }
+
+// Each emission is delayed by 0.32 s. Trim unvoiced 40 ms frames at both ends.
+pub fn spans(ws: [W], from: f64, voiced: i64 -> Option<bool> from { voiced }) -> Vec<(f32, f32)> {
+    let cursor = from
+    let raw = Vec.new<(i64, i64)>()
+    for w in ws {
+        let emitted = std.f64.round((w.t - 0.32f64) / 0.04f64).to_i64()
+        let floor = std.f64.round(cursor / 0.04f64).to_i64()
+        let a = if emitted > floor { emitted } else { floor }
+        let stop = std.f64.round((std.f64.max(w.tw, w.t) + 0.04f64 - 0.32f64) / 0.04f64).to_i64()
+        let b = if stop > a { stop } else { a + 1 }
+        while b - a > 1 && voiced(a) == .Some(false) { a += 1 }
+        while b - a > 1 && voiced(b - 1) == .Some(false) { b -= 1 }
+        raw.push((a, b))
+        cursor = b.to_f64() * 0.04f64
+    }
+    for i in 1..raw.len() {
+        if raw[i].0 - raw[i - 1].1 <= 3 { raw[i - 1].1 = raw[i].0 }
+    }
+    let out = Vec.new<(f32, f32)>()
+    for pair in raw { out.push(((pair.0.to_f64() * 0.04f64).to_f32(), (pair.1.to_f64() * 0.04f64).to_f32())) }
+    out
+}
+
+pub fn show_quotes(w: str, quotes: Option<(str, str)>) -> str {
+    if quotes is .Some(pair) { w.replace("«", pair.0).replace("»", pair.1) } else { w.clone() }
+}
+
+// Normalize a quote's direction from its position, then drop unpaired marks.
+pub fn balance_quotes(move ws: Vec<W>) -> Vec<W> {
+    let out = Vec.new<W>()
+    for w in move ws {
+        let cs = chars(w.w)
+        let front = w.w.len()
+        for c in cs {
+            if std.text.is_alphanumeric(c.code) {
+                front = c.offset
+                break
+            }
+        }
+        let end = 0u64
+        for c in cs { if std.text.is_alphanumeric(c.code) { end = c.offset + std.text.decode_char(w.w, c.offset).len } }
+        if end < front { end = front }
+        let prefix = w.w[0..front].clone().replace("»", "«")
+        let middle = w.w[front..end].clone()
+        let suffix = w.w[end..].clone().replace("«", "»")
+        let text = prefix
+        text.push(middle)
+        text.push(suffix)
+        out.push(W { w: text, ..w })
+    }
+    let opens = Vec.new<u64>()
+    for i in 0..out.len() {
+        let replacement = ""
+        for c in out[i].w.chars() {
+            if c == 0xabu32 {
+                opens.push(i)
+                std.text.push_char(mut replacement, c)
+            }
+            else if c == 0xbbu32 {
+                if !opens.is_empty() {
+                    let _dropped = opens.pop() catch { std.NotFound => 0u64 }
+                    std.text.push_char(mut replacement, c)
+                }
+            } else { std.text.push_char(mut replacement, c) }
+        }
+        out[i].w = replacement
+    }
+    for i in opens {
+        let s = out[i].w.clone()
+        let at = s.len()
+        for c in chars(s) { if c.code == 0xabu32 { at = c.offset } }
+        if at < s.len() {
+            let fixed = s[0..at].clone()
+            fixed.push(s[at + 2..])
+            out[i].w = fixed
+        }
+    }
+    let cleaned = Vec.new<W>()
+    for w in move out { if !w.w.is_empty() { cleaned.push(w) } }
+    cleaned
+}
+
+test "token pieces join and retain times" {
+    let pieces = ["", "▁he", "llo", "!", "▁world"]
+    let tk = [Token { id: 1, frame: 2, logp: -0.1f32 }, Token { id: 2, frame: 3, logp: -0.2f32 }, Token { id: 3, frame: 4, logp: -0.3f32 }, Token { id: 4, frame: 5, logp: -0.4f32 }]
+    let ws = words(pieces, tk, 1.0f64)
+    assert ws.len() == 2
+    assert ws[0].w == "hello!"
+    assert ws[0].ts.len() == 3
+    assert ws[1].w == "world"
+}
+
+test "CJK and Khmer units" {
+    let w = W { w: "你好", t: 0.0f64, te: 0.4f64, tw: 0.4f64, lp: 0.0f32, ts: [(0u64, 0.0f64), (3u64, 0.4f64)], join: false }
+    let out = units([w], .Char)
+    assert out.len() == 2 && out[0].w == "你" && out[1].w == "好" && out[1].join
+    let kh = W { w: "មក", t: 0.0f64, te: 0.0f64, tw: 0.0f64, lp: 0.0f32, ts: [(0u64, 0.0f64)], join: false }
+    let ko = units([kh], .Khmer)
+    assert ko.len() == 1 && ko[0].w == "មក"
+}
+
+test "punctuation and capitalization" {
+    assert is_end("done.", "")
+    assert is_end("好的。", "。？！")
+    assert !is_end("好的。", "")
+    assert trim_trail("然后，", "，、；：") == "然后"
+    assert cap("«привет»") == "«Привет»"
+    assert cap("20th") == "20th"
+}
+
+priv fn quote_words(s: str) -> str {
+    let ws = Vec.new<W>()
+    for part in s.split(" ") { ws.push(W { w: part.clone(), t: 0.0f64, te: 0.0f64, tw: 0.0f64, lp: 0.0f32, ts: [], join: false }) }
+    let balanced = balance_quotes(move ws)
+    let parts = Vec.new<str>()
+    for w in balanced { parts.push(w.w.clone()) }
+    std.text.join(parts, " ")
+}
+
+test "paired quotes follow word positions" {
+    assert quote_words("Проект «Кто сверху") == "Проект Кто сверху"
+    assert quote_words("Фильм Одиссея» собрал") == "Фильм Одиссея собрал"
+    assert quote_words("фильм »Одиссея« собрал") == "фильм «Одиссея» собрал"
+    assert quote_words("«Да», сказал он") == "«Да», сказал он"
+    assert quote_words("сказал « да") == "сказал да"
+}
+
+test "emission spans and late words" {
+    let w = W { w: "hello", t: 0.6f64, te: 0.6f64, tw: 0.6f64, lp: 0.0f32, ts: [], join: false }
+    let result = spans([w], 0.0f64) { _ => .Some(true) }
+    assert result.len() == 1
+    assert result[0].1 > result[0].0
+    let late = W { w: "hi", t: 0.2f64, te: 0.2f64, tw: 0.2f64, lp: 0.0f32, ts: [], join: false }
+    heard_until(mut late, 1.0f64)
+    assert late.tw > 1.0f64
+}

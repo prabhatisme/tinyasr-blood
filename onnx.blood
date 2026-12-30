@@ -1,0 +1,288 @@
+namespace tinyasr_blood.onnx
+
+pub enum Data {
+    F32(Vec<f32>)
+    U8(Vec<u8>)
+    I8(Vec<i8>)
+    I32(Vec<i32>)
+    I64(Vec<i64>)
+}
+
+pub struct Tensor { pub data: Data }
+
+pub fn Tensor.f32s(t: Tensor) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    match t.data {
+        .F32(v) => { for x in v { out.push(x) } }
+        .U8(v) => { for x in v { out.push(x.to_f32()) } }
+        .I8(v) => { for x in v { out.push(x.to_f32()) } }
+        .I32(v) => { for x in v { out.push(x.to_f32()) } }
+        .I64(v) => { for x in v { out.push(x.to_f32()) } }
+    }
+    out
+}
+
+pub struct Graph { pub tensors: Map<str, Tensor> }
+
+pub fn Graph.tensor(g: Graph, name: str) -> Option<Vec<f32>> {
+    if g.tensors.get_view(name) is .Some(t) { .Some(t.f32s()) } else { .None }
+}
+
+pub fn Graph.parse(b: [u8]) -> Result<Graph, str> {
+    let g = Graph { tensors: Map.new<str, Tensor>() }
+    let p = 0u64
+    let found = false
+    while p < b.len() {
+        let (key, v) = field(b, mut p)?
+        if key == 7 {
+            graph(mut g, payload(v)?, 0)?
+            found = true
+        }
+    }
+    if !found { return .Err("not an ONNX model") }
+    .Ok(g)
+}
+
+priv enum Value { Varint(u64), Bytes(Vec<u8>), Fixed32(u32), Fixed64 }
+
+priv fn varint(b: [u8], mut p: u64) -> Result<u64, str> {
+    let v = 0u64
+    for shift in 0..10u64 {
+        if p >= b.len() { return .Err("ONNX model: truncated") }
+        let c = b[p]
+        p += 1
+        if shift == 9 && c > 1u8 { return .Err("ONNX model: bad varint") }
+        v |= (c & 127u8).to_u64() << (shift * 7)
+        if c & 128u8 == 0u8 { return .Ok(v) }
+    }
+    .Err("ONNX model: bad varint")
+}
+
+priv fn field(b: [u8], mut p: u64) -> Result<(u64, Value), str> {
+    let key = varint(b, mut p)?
+    if key >> 3 == 0 { return .Err("ONNX model: unsupported field type") }
+    let v = match key & 7u64 {
+        0 => Value.Varint(varint(b, mut p)?)
+        1 => {
+            if b.len() - p < 8 { return .Err("ONNX model: truncated") }
+            p += 8
+            Value.Fixed64
+        }
+        2 => {
+            let n = varint(b, mut p)?
+            if n > b.len() - p { return .Err("ONNX model: truncated") }
+            let bytes = b[p..p + n].to_vec()
+            p += n
+            Value.Bytes(bytes)
+        }
+        5 => {
+            if b.len() - p < 4 { return .Err("ONNX model: truncated") }
+            let x = le32(b[p..p + 4])
+            p += 4
+            Value.Fixed32(x)
+        }
+        _ => return .Err("ONNX model: unsupported field type")
+    }
+    .Ok((key >> 3, v))
+}
+
+priv fn payload(v: Value) -> Result<Vec<u8>, str> {
+    if v is .Bytes(b) { .Ok(b.clone()) } else { .Err("ONNX model: unexpected field type") }
+}
+
+priv fn integer(v: Value) -> Result<u64, str> {
+    if v is .Varint(n) { .Ok(n) } else { .Err("ONNX model: unexpected field type") }
+}
+
+priv fn name(v: Value) -> Result<str, str> {
+    let b = payload(v)?
+    let s = std.text.from_utf8_slice(b) catch { _ => return .Err("ONNX model: bad name") }
+    .Ok(s)
+}
+
+priv fn le32(b: [u8]) -> u32 {
+    b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | b[3].to_u32() << 24
+}
+
+priv fn le64(b: [u8]) -> u64 {
+    let lo = le32(b[0..4]).to_u64()
+    lo | le32(b[4..8]).to_u64() << 32
+}
+
+priv fn ints(v: Value, mut out: Vec<i64>) -> Result<(), str> {
+    match v {
+        .Varint(n) => out.push(std.u64.cast_signed(n))
+        .Bytes(b) => {
+            let p = 0u64
+            while p < b.len() { out.push(std.u64.cast_signed(varint(b, mut p)?)) }
+        }
+        _ => return .Err("ONNX model: unexpected field type")
+    }
+    .Ok(())
+}
+
+priv fn floats(v: Value, mut out: Vec<f32>) -> Result<(), str> {
+    match v {
+        .Fixed32(n) => out.push(std.f32.from_bits(n))
+        .Bytes(b) => {
+            if b.len() % 4 != 0 { return .Err("ONNX model: tensor size does not match its shape") }
+            for i in 0..b.len() / 4 { out.push(std.f32.from_bits(le32(b[i * 4..i * 4 + 4]))) }
+        }
+        _ => return .Err("ONNX model: unexpected field type")
+    }
+    .Ok(())
+}
+
+priv fn tensor(b: [u8]) -> Result<(str, Tensor), str> {
+    let p = 0u64
+    let dims = Vec.new<u64>()
+    let ty = 0u64
+    let label = ""
+    let raw = Vec.new<u8>()
+    let fs = Vec.new<f32>()
+    let i32s = Vec.new<i64>()
+    let i64s = Vec.new<i64>()
+    while p < b.len() {
+        let (key, v) = field(b, mut p)?
+        match key {
+            1 => {
+                let ds = Vec.new<i64>()
+                ints(v, mut ds)?
+                for d in ds {
+                    if d < 0 { return .Err("ONNX model: negative tensor size") }
+                    dims.push(d.to_u64())
+                }
+            }
+            2 => ty = integer(v)?
+            4 => floats(v, mut fs)?
+            5 => ints(v, mut i32s)?
+            7 => ints(v, mut i64s)?
+            8 => label = name(v)?
+            9 => raw = payload(v)?
+            _ => {}
+        }
+    }
+    let n = 1u64
+    for d in dims {
+        if d > 0 && n > std.u64.MAX / d { return .Err("ONNX model: tensor too large") }
+        n *= d
+    }
+    let data = match ty {
+        1 => {
+            if !raw.is_empty() {
+                if raw.len() % 4 != 0 { return .Err("ONNX model: tensor size does not match its shape") }
+                let v = Vec.new<f32>()
+                for i in 0..raw.len() / 4 { v.push(std.f32.from_bits(le32(raw[i * 4..i * 4 + 4]))) }
+                Data.F32(v)
+            } else { Data.F32(fs) }
+        }
+        2 => {
+            if !raw.is_empty() { Data.U8(raw) }
+            else {
+                let v = Vec.new<u8>()
+                for x in i32s { v.push(x.to_u8()) }
+                Data.U8(v)
+            }
+        }
+        3 => {
+            let v = Vec.new<i8>()
+            if !raw.is_empty() {
+                for x in raw { v.push(if x >= 128u8 { (x.to_i16() - 256).to_i8() } else { x.to_i8() }) }
+            } else { for x in i32s { v.push(x.to_i8()) } }
+            Data.I8(v)
+        }
+        6 => {
+            let v = Vec.new<i32>()
+            if !raw.is_empty() {
+                if raw.len() % 4 != 0 { return .Err("ONNX model: tensor size does not match its shape") }
+                for i in 0..raw.len() / 4 {
+                    v.push(std.u32.cast_signed(le32(raw[i * 4..i * 4 + 4])))
+                }
+            } else { for x in i32s { v.push(x.to_i32()) } }
+            Data.I32(v)
+        }
+        7 => {
+            let v = Vec.new<i64>()
+            if !raw.is_empty() {
+                if raw.len() % 8 != 0 { return .Err("ONNX model: tensor size does not match its shape") }
+                for i in 0..raw.len() / 8 { v.push(std.u64.cast_signed(le64(raw[i * 8..i * 8 + 8]))) }
+            } else { v = i64s }
+            Data.I64(v)
+        }
+        _ => Data.U8([])
+    }
+    let len = match data { .F32(v) => v.len(), .U8(v) => v.len(), .I8(v) => v.len(), .I32(v) => v.len(), .I64(v) => v.len() }
+    if len != n && ty != 9 && ty != 8 && ty != 0 { return .Err("ONNX model: tensor size does not match its shape") }
+    .Ok((label, Tensor { data }))
+}
+
+priv fn graph(mut g: Graph, b: [u8], depth: u64) -> Result<(), str> {
+    if depth > 8 { return .Err("ONNX model: subgraphs nested too deep") }
+    let p = 0u64
+    while p < b.len() {
+        let (key, v) = field(b, mut p)?
+        if key == 1 { node(mut g, payload(v)?, depth)? }
+        if key == 5 {
+            let (label, t) = tensor(payload(v)?)?
+            g.tensors.insert(label, t)
+        }
+    }
+    .Ok(())
+}
+
+priv fn node(mut g: Graph, b: [u8], depth: u64) -> Result<(), str> {
+    let p = 0u64
+    let op = ""
+    let output = ""
+    let value: Option<Tensor> = .None
+    while p < b.len() {
+        let (key, v) = field(b, mut p)?
+        if key == 2 && output.is_empty() { output = name(v)? }
+        if key == 4 { op = name(v)? }
+        if key == 5 {
+            let attr = payload(v)?
+            let q = 0u64
+            while q < attr.len() {
+                let (an, av) = field(attr, mut q)?
+                if an == 5 { value = .Some(tensor(payload(av)?)?.1) }
+                if an == 6 { graph(mut g, payload(av)?, depth + 1)? }
+            }
+        }
+    }
+    if op == "Constant" && !output.is_empty() {
+        if value is .Some(t) { g.tensors.insert(output, t) }
+    }
+    .Ok(())
+}
+
+test "ONNX initializer and constant" {
+    // Model.graph.initializer: Tensor(name="a", shape=[1], FLOAT, float_data=[1.0]).
+    let initializer = [0x3au8, 0x0eu8, 0x2au8, 0x0cu8, 0x08u8, 0x01u8, 0x10u8, 0x01u8, 0x25u8, 0x00u8, 0x00u8, 0x80u8, 0x3fu8, 0x42u8, 0x01u8, 0x61u8]
+    let g = Graph.parse(initializer)
+    assert g.is_ok()
+    if g is .Ok(model) {
+        if model.tensor("a") is .Some(v) { assert v == [1.0f32] } else { assert false }
+    }
+    // Constant node with TensorProto carried by AttributeProto.t.
+    let constant = [0x3au8, 0x1cu8, 0x0au8, 0x1au8, 0x12u8, 0x01u8, 0x63u8, 0x22u8, 0x08u8, 0x43u8, 0x6fu8, 0x6eu8, 0x73u8, 0x74u8, 0x61u8, 0x6eu8, 0x74u8, 0x2au8, 0x0bu8, 0x2au8, 0x09u8, 0x08u8, 0x01u8, 0x10u8, 0x01u8, 0x25u8, 0x00u8, 0x00u8, 0x80u8, 0x3fu8]
+    if Graph.parse(constant) is .Ok(model) {
+        if model.tensor("c") is .Some(v) { assert v == [1.0f32] } else { assert false }
+    } else { assert false }
+}
+
+test "ONNX rejects bad wire data" {
+    if Graph.parse([]) is .Err(e) { assert e == "not an ONNX model" } else { assert false }
+    assert Graph.parse([0x3au8, 0x05u8, 0x01u8]).is_err()
+    assert Graph.parse([0x3fu8]).is_err()
+}
+
+test "ONNX decodes signed raw integers" {
+    let raw_i32 = [0x3au8, 0x11u8, 0x2au8, 0x0fu8, 0x08u8, 0x01u8, 0x10u8, 0x06u8, 0x42u8, 0x03u8, 0x6eu8, 0x65u8, 0x67u8, 0x4au8, 0x04u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    if Graph.parse(raw_i32) is .Ok(g) {
+        if g.tensor("neg") is .Some(v) { assert v == [-1.0f32] } else { assert false }
+    } else { assert false }
+    let raw_i64 = [0x3au8, 0x17u8, 0x2au8, 0x15u8, 0x08u8, 0x01u8, 0x10u8, 0x07u8, 0x42u8, 0x05u8, 0x6eu8, 0x65u8, 0x67u8, 0x36u8, 0x34u8, 0x4au8, 0x08u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    if Graph.parse(raw_i64) is .Ok(g) {
+        if g.tensor("neg64") is .Some(v) { assert v == [-1.0f32] } else { assert false }
+    } else { assert false }
+}

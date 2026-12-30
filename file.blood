@@ -1,0 +1,227 @@
+namespace tinyasr_blood.file
+
+pub struct Transcription {
+    pub models: tinyasr_blood.Models
+    pub lang_index: u64
+    pub beam: u64
+    pub audio: Vec<f32>
+    pub flags: Vec<bool>
+    pub base: u64
+    pub total_samples: u64
+    pub eof: bool
+    pub vad_state: tinyasr_blood.vad.VadState
+    pub vad_in: bool
+    pub vad_done: u64
+    pub open0: u64
+    pub context_len: u64
+    pub eou_tried_to: u64
+    pub ended: bool
+    pub last_end: f64
+    pub context_graph: Option<tinyasr_blood.context.ContextGraph>
+    pub para_state: tinyasr_blood.tinypar.ParaState
+}
+
+pub fn Transcription.new(m: tinyasr_blood.Models, lang: str, beam: u64) -> Result<Transcription, str> {
+    let index = tinyasr_blood.one_lang(m.langs(), lang)?
+    .Ok(Transcription {
+        models: m.clone(), lang_index: index, beam: std.num.max(beam, 1u64), audio: [], flags: [],
+        base: 0, total_samples: 0, eof: false, vad_state: tinyasr_blood.vad.VadState.new(),
+        vad_in: false, vad_done: 0, open0: 0, context_len: 0, eou_tried_to: 0,
+        ended: true, last_end: 0.0f64, context_graph: .None, para_state: tinyasr_blood.tinypar.ParaState.new()
+    })
+}
+
+pub fn Transcription.lang(t: Transcription) -> str { t.models.asr.langs[t.lang_index].code.clone() }
+pub fn Transcription.duration(t: Transcription) -> f32 {
+    ((t.total_samples + tinyasr_blood.session.FR - 1) / tinyasr_blood.session.FR * tinyasr_blood.session.FR).to_f32() / 16000.0f32
+}
+pub fn Transcription.position(t: Transcription) -> f32 { t.open0.to_f32() * 0.04f32 }
+
+pub fn Transcription.set_context(mut t: Transcription, sources: [tinyasr_blood.context.Source], score: f32) {
+    t.context_graph = if sources.is_empty() { .None } else { t.models.asr.build_context(t.lang_index, sources, score) }
+}
+pub fn Transcription.set_context_phrases(mut t: Transcription, phrases: [str], score: f32) {
+    t.context_graph = if phrases.is_empty() { .None } else { t.models.asr.build_context_phrases(t.lang_index, phrases, score) }
+}
+
+pub fn Transcription.push(mut t: Transcription, pcm: [f32]) {
+    if t.eof { return }
+    for v in pcm { t.audio.push(v) }
+    t.total_samples += pcm.len()
+}
+
+pub fn Transcription.finish(mut t: Transcription) {
+    if t.eof { return }
+    t.eof = true
+    let rem = t.audio.len() % tinyasr_blood.session.FR
+    if rem > 0 { for _ in 0..tinyasr_blood.session.FR - rem { t.audio.push(0.0f32) } }
+}
+
+priv fn Transcription.frames(t: Transcription) -> u64 { t.base + t.audio.len() / tinyasr_blood.session.FR }
+priv fn Transcription.flag(t: Transcription, f: u64) -> bool {
+    f >= t.base && f - t.base < t.flags.len() && t.flags[f - t.base]
+}
+priv fn Transcription.heard_to(mut t: Transcription, to: u64) {
+    let fr = tinyasr_blood.session.FR
+    let stop = std.num.min(to, t.frames())
+    for f in t.base + t.flags.len()..stop {
+        let end = (f + 1) * fr
+        while t.vad_done + tinyasr_blood.vad.CHUNK <= end {
+            let off = t.vad_done - t.base * fr
+            if off + tinyasr_blood.vad.CHUNK > t.audio.len() { break }
+            let p = t.models.vad.chunk(mut t.vad_state, t.audio[off..off + tinyasr_blood.vad.CHUNK])
+            t.vad_in = p > t.models.asr.vad_on || (t.vad_in && p > t.models.asr.vad_off)
+            t.vad_done += tinyasr_blood.vad.CHUNK
+        }
+        t.flags.push(t.vad_in)
+    }
+}
+
+priv fn Transcription.speech_from(mut t: Transcription, start: u64) -> Option<u64> {
+    let n = t.frames()
+    let i = start
+    while i < n {
+        t.heard_to(i + 250)
+        let limit = t.base + t.flags.len()
+        while i < limit {
+            if t.flag(i) { return .Some(i) }
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn Transcription.drain_old(mut t: Transcription) {
+    let back = std.num.max(t.context_len, 100u64)
+    let keep = if t.open0 > back { t.open0 - back } else { 0u64 }
+    let keep = std.num.min(keep, t.vad_done / tinyasr_blood.session.FR)
+    if keep <= t.base { return }
+    let drop = std.num.min(keep - t.base, t.flags.len())
+    t.audio = t.audio.slice(drop * tinyasr_blood.session.FR, t.audio.len())
+    t.flags = t.flags.slice(drop, t.flags.len())
+    t.base += drop
+}
+
+pub fn Transcription.next(mut t: Transcription) -> Option<Vec<tinyasr_blood.Word>> {
+    let n = t.frames()
+    let fr = tinyasr_blood.session.FR
+    loop {
+        let .Some(first) = t.speech_from(t.open0) else {
+            if !t.eof && t.context_len == 0 {
+                t.open0 = n
+                t.drain_old()
+            }
+            return .None
+        }
+        let cap = first + 500
+        t.heard_to(cap + 31)
+        let b = first
+        let quiet = 0u64
+        let ended = false
+        while b < n && b < cap && quiet < 75 {
+            quiet = if t.flag(b) { 0 } else { quiet + 1 }
+            b += 1
+            if quiet == 6 && t.models.asr.has_head() && b > t.eou_tried_to {
+                if !t.eof && b + 31 > n { return .None }
+                let clear = true
+                for k in b..std.num.min(b + 6, n) { if t.flag(k) { clear = false } }
+                if clear {
+                    t.eou_tried_to = b
+                    let start = std.num.max(t.open0, if b > 750 { b - 750 } else { 0u64 })
+                    let from = std.num.max(t.base, start)
+                    let p = t.models.asr.full_head(t.audio[(from - t.base) * fr..(b - t.base) * fr], t.lang_index).1
+                    if p is .Some(prob) && prob > 0.5f32 { b = std.num.min(b + 6, n)
+                        ended = true
+                        break }
+                }
+            }
+        }
+        let end = ended || quiet >= 75
+        if !t.eof && ((!end && b < cap) || b + 25 > n) { return .None }
+        let full = !end && b >= cap && (b < n || !t.eof)
+        let last = !end && t.eof && b >= n
+        let a = std.num.max(t.base, if t.open0 > t.context_len { t.open0 - t.context_len } else { 0u64 })
+        let pair = tinyasr_blood.session.compress(t.audio[(a - t.base) * fr..(b - t.base) * fr], t.flags[a - t.base..b - t.base], a)
+        let tk = t.models.asr.full(pair.0, t.lang_index, t.beam, t.context_graph)
+        let mapped = tinyasr_blood.session.remap(tk, pair.1)
+        let decoded = tinyasr_blood.text.words(t.models.asr.pieces, mapped, 0.0f64)
+        let ws: Vec<tinyasr_blood.text.W> = []
+        for w in decoded { if w.t + 0.02f64 >= t.open0.to_f64() * 0.04f64 { ws.push(w.clone()) } }
+        let next = b
+        let context_len = 0u64
+        if full && ws.len() > 1 {
+            let cut = ws.len() - 2
+            for j in 0..ws.len() - 1 {
+                if tinyasr_blood.text.is_end(ws[j].w, t.models.asr.langs[t.lang_index].ends) { cut = j }
+            }
+            if cut == ws.len() - 2 {
+                let gap = 0.0f64
+                for j in 0..ws.len() - 1 {
+                    let d = ws[j + 1].t - ws[j].te
+                    if d > gap { gap = d
+                        cut = j }
+                }
+                context_len = 100
+            } else { context_len = 25 }
+            next = ((ws[cut].te + ws[cut + 1].t) * 12.5f64).to_u64()
+            ws = ws.slice(0, cut + 1)
+        }
+        if end && !ws.is_empty() {
+            let i = ws.len() - 1
+            let lang = t.models.asr.langs[t.lang_index]
+            if !tinyasr_blood.text.is_end(ws[i].w, lang.ends) {
+                let word = tinyasr_blood.text.trim_trail(ws[i].w, lang.trim)
+                word.push(tinyasr_blood.session.end_mark(lang))
+                ws[i].w = word
+            }
+        } else if last && !ws.is_empty() {
+            let i = ws.len() - 1
+            let lang = t.models.asr.langs[t.lang_index]
+            if tinyasr_blood.session.open_end(ws[i].w, lang) {
+                let from = std.num.max(t.base, if b > 750 { b - 750 } else { t.open0 })
+                let turn = t.audio[(from - t.base) * fr..(b - t.base) * fr].to_vec()
+                let extra = if quiet < 6 { 6 - quiet } else { 0u64 }
+                for _ in 0..extra * fr { turn.push(0.0f32) }
+                let p = t.models.asr.full_head(turn, t.lang_index).1
+                if p is .Some(prob) { ws[i].w = tinyasr_blood.session.close(ws[i].w, prob > 0.5f32, lang) }
+            }
+        }
+        t.open0 = std.num.max(next, t.open0 + 1)
+        t.context_len = context_len
+        t.eou_tried_to = 0
+        if ws.is_empty() { t.drain_old()
+            continue }
+        if t.ended { ws[0].w = tinyasr_blood.text.cap(ws[0].w) }
+        t.ended = tinyasr_blood.text.is_end(ws[ws.len() - 1].w, t.models.asr.langs[t.lang_index].ends)
+        let out = tinyasr_blood.session.emit(tinyasr_blood.text.balance_quotes(ws), t.models, t.lang_index, t.flags, t.base, t.last_end)
+        if t.models.para is .Some(para) {
+            out = t.para_state.format_piece(para, out, [], t.models.asr.langs[t.lang_index].code)
+        }
+        if !out.is_empty() { t.last_end = out[out.len() - 1].end.to_f64() }
+        t.drain_old()
+        return .Some(out)
+    }
+}
+
+test "file construction rejects missing language" {
+    let codes = ["en"]
+    assert tinyasr_blood.one_lang(codes, "").is_err()
+}
+
+test "file cuts at three seconds of silence and adds sentence mark" {
+    let files = tinyasr_blood.Files { asr: tinyasr_blood.model.synthetic_tzf_bytes(), vad: tinyasr_blood.vad.synthetic_onnx_bytes() }
+    let .Ok(models) = tinyasr_blood.Models.load(files) else { assert false
+        return }
+    let .Ok(t) = Transcription.new(models, "en", 1) else { assert false
+        return }
+    t.push(Vec.filled(90 * tinyasr_blood.session.FR, 0.0f32))
+    t.flags = Vec.filled(90, false)
+    for i in 0..10u64 { t.flags[i] = true }
+    t.vad_done = 90 * tinyasr_blood.session.FR
+    t.finish()
+    let .Some(ws) = t.next() else { assert false
+        return }
+    assert !ws.is_empty()
+    assert tinyasr_blood.text.is_end(ws[ws.len() - 1].text, "")
+    assert t.next().is_none()
+}

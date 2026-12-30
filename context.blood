@@ -1,0 +1,339 @@
+namespace tinyasr_blood.context
+
+pub const DEFAULT_CONTEXT_SCORE: f32 = 1.3f32
+priv const MAX_PHRASES: u64 = 32
+
+@derive(Copy)
+priv struct Edge {
+    priv token: u32
+    priv next: u16
+}
+
+priv struct Node {
+    priv edges: Vec<Edge>
+    priv fail: u16
+    priv pending: f32
+    priv output: f32
+}
+
+pub struct ContextGraph {
+    priv nodes: Vec<Node>
+    priv root: Vec<u16>
+}
+
+priv fn edge(edges: [Edge], token: u32) -> u16 {
+    for e in edges { if e.token == token { return e.next } }
+    0
+}
+
+pub fn from_token_seqs(seqs: [Vec<u32>], vocab_size: u64, score: f32) -> ContextGraph {
+    let nodes: Vec<Node> = [Node { edges: [], fail: 0, pending: 0.0f32, output: 0.0f32 }]
+    let ends: Vec<bool> = [false]
+    for seq in seqs {
+        if seq.is_empty() { continue }
+        let cur = 0u64
+        for tok in seq {
+            let next = edge(nodes[cur].edges, tok)
+            if next != 0 { cur = next.to_u64() }
+            else {
+                if nodes.len() >= 65535 { break }
+                let child = nodes.len().to_u16()
+                nodes[cur].edges.push(Edge { token: tok, next: child })
+                nodes.push(Node { edges: [], fail: 0, pending: 0.0f32, output: 0.0f32 })
+                ends.push(false)
+                cur = child.to_u64()
+            }
+        }
+        ends[cur] = true
+    }
+    let queue: Vec<u16> = []
+    for e in nodes[0].edges {
+        let c = e.next.to_u64()
+        if ends[c] { nodes[c].output = score }
+        else { nodes[c].pending = score }
+        queue.push(e.next)
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let u = queue[head].to_u64()
+        head += 1
+        let pending = nodes[u].pending
+        for e in nodes[u].edges {
+            let c = e.next.to_u64()
+            if ends[c] { nodes[c].output = pending + score }
+            else { nodes[c].pending = pending + score }
+            let f = nodes[u].fail.to_u64()
+            while f != 0 && edge(nodes[f].edges, e.token) == 0 { f = nodes[f].fail.to_u64() }
+            nodes[c].fail = edge(nodes[f].edges, e.token)
+            queue.push(e.next)
+        }
+    }
+    let root = Vec.filled(std.num.max(vocab_size, 1u64), 0u16)
+    for e in nodes[0].edges { if e.token.to_u64() < root.len() { root[e.token.to_u64()] = e.next } }
+    ContextGraph { nodes, root }
+}
+
+pub fn step(g: ContextGraph, state: u16, token_id: u32) -> (u16, f32) {
+    let prev = if state.to_u64() < g.nodes.len() { g.nodes[state.to_u64()].pending } else { return (0, 0.0f32) }
+    let cur = state.to_u64()
+    let next = 0u16
+    if cur == 0 {
+        if token_id.to_u64() < g.root.len() { next = g.root[token_id.to_u64()] }
+    } else {
+        loop {
+            next = edge(g.nodes[cur].edges, token_id)
+            if next != 0 { break }
+            if cur == 0 { break }
+            cur = g.nodes[cur].fail.to_u64()
+            if cur == 0 {
+                if token_id.to_u64() < g.root.len() { next = g.root[token_id.to_u64()] }
+                break
+            }
+        }
+    }
+    if next == 0 { return (0, -prev) }
+    let n = g.nodes[next.to_u64()]
+    (next, n.pending + n.output - prev)
+}
+
+pub fn delta(g: ContextGraph, state: u16, token_id: u32) -> f32 { step(g, state, token_id).1 }
+
+pub fn finalize(g: ContextGraph, state: u16) -> f32 {
+    if state.to_u64() >= g.nodes.len() { return 0.0f32 }
+    -g.nodes[state.to_u64()].pending
+}
+
+priv fn encode_word(pieces: [str], allowed: [u32], word: str) -> Option<Vec<u32>> {
+    if word.is_empty() { return .None }
+    let s = "▁${word}"
+    let n = s.len()
+    let counts = Vec.filled(n + 1, std.u64.MAX)
+    let sums = Vec.filled(n + 1, std.u64.MAX)
+    let prev = Vec.filled(n + 1, 0u64)
+    let ids = Vec.filled(n + 1, 0u32)
+    counts[0] = 0
+    sums[0] = 0
+    for pos in 0..n {
+        if counts[pos] == std.u64.MAX || !s.is_char_boundary(pos) { continue }
+        for id in allowed {
+            if id == 0 || id == tinyasr_blood.text.EOU_TOKEN || id.to_u64() >= pieces.len() { continue }
+            let piece = pieces[id.to_u64()]
+            if piece.is_empty() || piece.starts_with("<") || !s[pos..n].starts_with(piece) { continue }
+            let dest = pos + piece.len()
+            let count = counts[pos] + 1
+            let sum = sums[pos] + id.to_u64()
+            if count < counts[dest] || count == counts[dest] && sum < sums[dest] {
+                counts[dest] = count
+                sums[dest] = sum
+                prev[dest] = pos
+                ids[dest] = id
+            }
+        }
+    }
+    if counts[n] == std.u64.MAX { return .None }
+    let out: Vec<u32> = []
+    let at = n
+    while at > 0 {
+        out.push(ids[at])
+        at = prev[at]
+    }
+    let rev: Vec<u32> = []
+    for i in 0..out.len() { rev.push(out[out.len() - i - 1]) }
+    .Some(rev)
+}
+
+pub fn encode_phrase(pieces: [str], allowed: [u32], phrase: str) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    for word in std.text.split_whitespace(phrase) {
+        let .Some(ids) = encode_word(pieces, allowed, word) else { return .None }
+        for id in ids { out.push(id) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn from_phrases(pieces: [str], allowed: [u32], phrases: [str], score: f32) -> Option<ContextGraph> {
+    let seqs: Vec<Vec<u32>> = []
+    for i in 0..std.num.min(phrases.len(), MAX_PHRASES * 2) {
+        let raw = phrases[i].trim()
+        if raw.is_empty() { continue }
+        let lower = std.text.lower(raw)
+        let titled = title_case(lower)
+        let variants = [raw, lower, titled]
+        for v in variants {
+            if encode_phrase(pieces, allowed, v) is .Some(ids) {
+                if ids.len() >= 2 && ids.len() <= 12 && !seqs.contains(ids) { seqs.push(ids) }
+            }
+        }
+    }
+    if seqs.is_empty() { return .None }
+    let strength = if score > 0.0f32 && score < std.f32.INFINITY { score } else { DEFAULT_CONTEXT_SCORE }
+    .Some(from_token_seqs(seqs, pieces.len(), strength))
+}
+
+priv fn title_case(s: str) -> str {
+    let out = ""
+    let next = true
+    for c in s.chars() {
+        if std.text.is_whitespace(c) { next = true; std.text.push_char(mut out, c) }
+        else {
+            std.text.push_char(mut out, if next { std.text.upper_char(c) } else { c })
+            next = false
+        }
+    }
+    out
+}
+
+pub struct Source {
+    pub text: str
+    pub weight: f32
+}
+
+priv struct Candidate {
+    priv key: str
+    priv display: str
+    priv score: f32
+}
+
+priv fn clean_token(raw: str) -> str {
+    let start = 0u64
+    while start < raw.len() {
+        let d = std.text.decode_char(raw, start)
+        let c: u32 = d.c
+        if c != 64 && c != 35 && c != 40 && c != 91 && c != 123 && c != 34 && c != 39 && c != 171 && c != 8220 && c != 8212 && c != 8211 && c != 45 { break }
+        start += d.len
+    }
+    let end = raw.len()
+    while end > start {
+        let p = std.text.char_start_before(raw, end)
+        let d = std.text.decode_char(raw, p)
+        if std.text.is_alphanumeric(d.c) { break }
+        end = p
+    }
+    raw[start..end]
+}
+
+priv fn pronounceable(s: str) -> bool {
+    let letters = 0u64
+    let digits = 0u64
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 95 || u == 47 || u == 61 || u == 92 { return false }
+        if std.text.is_alphabetic(c) { letters += 1 }
+        else if u >= 48 && u <= 57 { digits += 1 }
+        else if u != 45 && u != 39 && u != 8217 { return false }
+    }
+    letters >= 2 && digits <= 2
+}
+
+priv fn ortho(s: str, mid: bool) -> (bool, bool, bool) {
+    let first = true
+    let first_upper = false
+    let seen_lower = false
+    let internal_upper = false
+    let all_upper = true
+    let letters = 0u64
+    for c in s.chars() {
+        if !std.text.is_alphabetic(c) { continue }
+        let up = std.text.upper_char(c) == c && std.text.lower_char(c) != c
+        let lo = std.text.lower_char(c) == c && std.text.upper_char(c) != c
+        letters += 1
+        if first { first_upper = up; first = false }
+        else if up && seen_lower { internal_upper = true }
+        if lo { seen_lower = true; all_upper = false }
+    }
+    (mid && first_upper && seen_lower, internal_upper, all_upper && letters >= 3 && letters <= 6)
+}
+
+priv fn add_candidate(mut best: Vec<Candidate>, key: str, display: str, score: f32) {
+    for i in 0..best.len() {
+        if best[i].key == key {
+            if score > best[i].score { best[i].score = score; best[i].display = display.clone() }
+            return
+        }
+    }
+    best.push(Candidate { key: key.clone(), display: display.clone(), score })
+}
+
+pub fn extract_phrases(pieces: [str], allowed: [u32], sources: [Source], max_phrases: u64) -> Vec<str> {
+    let best: Vec<Candidate> = []
+    if max_phrases == 0 || pieces.is_empty() { return [] }
+    for source in sources {
+        if source.text.is_empty() || source.weight <= 0.0f32 { continue }
+        let title = source.weight >= 1.8f32
+        let prev_end = true
+        let prev_title = ""
+        let prev_pieces = 0u64
+        for raw in std.text.split_whitespace(source.text) {
+            let ends = raw.ends_with(".") || raw.ends_with("!") || raw.ends_with("?") || raw.ends_with("…")
+            let cleaned = clean_token(raw).clone()
+            let char_len = std.text.char_count(cleaned)
+            if char_len < 3 || char_len > 32 || !pronounceable(cleaned) {
+                prev_end = ends
+                prev_title = ""
+                continue
+            }
+            let lower = std.text.lower(cleaned)
+            let .Some(ids) = encode_word(pieces, allowed, lower) else {
+                prev_end = ends
+                prev_title = ""
+                continue
+            }
+            let flags = ortho(cleaned, !prev_end)
+            let count = ids.len()
+            let keep = if count <= 1 { title && (flags.1 || flags.2) } else { count <= 8 }
+            if keep {
+                let rank = 0.0f32
+                for id in ids { rank += id.to_f32() }
+                rank /= count.to_f32() * pieces.len().to_f32()
+                let cue = (if flags.1 { 1.5f32 } else { 0.0f32 }) + (if flags.0 { 1.0f32 } else { 0.0f32 }) + (if flags.2 { 1.2f32 } else { 0.0f32 })
+                add_candidate(mut best, lower, cleaned, source.weight * (count.to_f32() + rank + cue))
+            }
+            if title && count <= 6 {
+                if !prev_title.is_empty() && prev_pieces + count >= 3 && prev_pieces + count <= 9 {
+                    let bigram = "${prev_title} ${cleaned}"
+                    add_candidate(mut best, std.text.lower(bigram), bigram, source.weight * ((prev_pieces + count).to_f32() + 1.5f32))
+                }
+                prev_title = cleaned
+                prev_pieces = count
+            } else { prev_title = "" }
+            prev_end = ends
+        }
+    }
+    best.sort_by { a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } }
+    let result: Vec<str> = []
+    for i in 0..std.num.min(max_phrases, best.len()) { result.push(best[i].display.clone()) }
+    result
+}
+
+pub fn from_sources(pieces: [str], allowed: [u32], sources: [Source], score: f32) -> Option<ContextGraph> {
+    let phrases = extract_phrases(pieces, allowed, sources, MAX_PHRASES)
+    from_phrases(pieces, allowed, phrases, score)
+}
+
+test "context complete and partial refund" {
+    let g = from_token_seqs([[10u32, 20u32, 30u32]], 64, 1.5f32)
+    let a = step(g, 0, 10)
+    let b = step(g, a.0, 20)
+    let c = step(g, b.0, 30)
+    let d = step(g, c.0, 99)
+    assert a.1 + b.1 + c.1 + d.1 + finalize(g, d.0) == 4.5f32
+    let p = step(g, b.0, 99)
+    assert a.1 + b.1 + p.1 + finalize(g, p.0) == 0.0f32
+    assert a.1 + b.1 + finalize(g, b.0) == 0.0f32
+}
+
+test "BPE uses minimum piece count" {
+    let pieces = ["<blk>", "▁Avias", "▁Avia", "sales", "a", "l", "e", "s"]
+    assert encode_phrase(pieces, [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32], "Aviasales") == .Some([2u32, 3u32])
+}
+
+test "source fertility drops common pieces" {
+    let pieces = ["<blk>", "▁the", "▁channel", "▁official", "▁hello", "▁video", "▁t", "iny", "as", "r", "▁z", "ap", "<eou>", "form", "er"]
+    let allowed = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32]
+    let found = extract_phrases(pieces, allowed, [Source { text: "TinyASR", weight: 2.0f32 }, Source { text: "hello the official channel video about Zapformer https://t.me/test", weight: 1.0f32 }], 10)
+    assert found.contains("TinyASR")
+    assert found.contains("Zapformer")
+    assert !found.contains("channel")
+    assert !found.contains("official")
+    assert !found.contains("video")
+}

@@ -1,0 +1,204 @@
+namespace tinyasr_blood.vad
+
+pub const CHUNK: u64 = 512
+priv const CTX: u64 = 64
+priv const H: u64 = 128
+
+priv struct Conv {
+    w: Vec<f32>
+    b: Vec<f32>
+    input: u64
+    output: u64
+    stride: u64
+}
+
+pub struct Vad {
+    priv basis: Vec<f32>
+    priv convs: Vec<Conv>
+    priv w_ih: Vec<f32>
+    priv w_hh: Vec<f32>
+    priv b: Vec<f32>
+    priv out_w: Vec<f32>
+    priv out_b: f32
+}
+
+pub struct VadState { pub h: Vec<f32>, pub c: Vec<f32>, pub ctx: Vec<f32> }
+
+pub fn VadState.new() -> VadState {
+    VadState { h: Vec.filled(H, 0.0f32), c: Vec.filled(H, 0.0f32), ctx: Vec.filled(CTX, 0.0f32) }
+}
+
+priv fn weight(g: tinyasr_blood.onnx.Graph, prefix: str, suffix: str, n: u64) -> Result<Vec<f32>, str> {
+    let key = prefix.clone()
+    key.push(suffix)
+    let .Some(v) = g.tensor(key) else { return .Err("silero_vad.onnx: weights not found (Silero VAD v5 or v6 expected)") }
+    if v.len() != n { return .Err("silero_vad.onnx: a weight has an unexpected size (Silero VAD v5 or v6 expected)") }
+    .Ok(v)
+}
+
+pub fn Vad.from_onnx(bytes: [u8]) -> Result<Vad, str> {
+    let g = tinyasr_blood.onnx.Graph.parse(bytes)?
+    let prefix = if g.tensor("16k/stft.forward_basis_buffer").is_some() { "16k/" } else { "If_0_then_branch__Inline_0__" }
+    let basis = weight(g, prefix, "stft.forward_basis_buffer", 258 * 256)?
+    let convs = Vec.new<Conv>()
+    for i in 0..4u64 {
+        let input = if i == 0 { 129u64 } else if i == 1 { 128u64 } else { 64u64 }
+        let output = if i == 0 || i == 3 { 128u64 } else { 64u64 }
+        let stride = if i == 1 || i == 2 { 2u64 } else { 1u64 }
+        let name = "encoder."
+        name.push("$i")
+        let wn = name.clone()
+        wn.push(".reparam_conv.weight")
+        let bn = name.clone()
+        bn.push(".reparam_conv.bias")
+        convs.push(Conv { w: weight(g, prefix, wn, output * input * 3)?, b: weight(g, prefix, bn, output)?, input, output, stride })
+    }
+    let bi = weight(g, prefix, "decoder.rnn.bias_ih", 4 * H)?
+    let bh = weight(g, prefix, "decoder.rnn.bias_hh", 4 * H)?
+    let b = Vec.filled(4 * H, 0.0f32)
+    for i in 0..b.len() { b[i] = bi[i] + bh[i] }
+    let out_b = weight(g, prefix, "decoder.decoder.2.bias", 1)?[0]
+    .Ok(Vad {
+        basis,
+        convs,
+        w_ih: weight(g, prefix, "decoder.rnn.weight_ih", 4 * H * H)?,
+        w_hh: weight(g, prefix, "decoder.rnn.weight_hh", 4 * H * H)?,
+        b,
+        out_w: weight(g, prefix, "decoder.decoder.2.weight", H)?,
+        out_b
+    })
+}
+
+pub fn im2col(x: [f32], frames: u64, channels: u64, out_frames: u64, stride: u64) -> Vec<f32> {
+    assert frames > 0 && stride > 0 && x.len() == frames * channels
+    assert out_frames == (frames - 1) / stride + 1
+    tinyasr_blood.kernels.im2col3(x, frames, channels, stride)
+}
+
+pub fn Vad.chunk(v: Vad, mut st: VadState, x: [f32]) -> f32 {
+    assert x.len() == CHUNK
+    let n = CTX + CHUNK
+    let a = Vec.filled(n + 64, 0.0f32)
+    for i in 0..CTX { a[i] = st.ctx[i] }
+    for i in 0..CHUNK { a[CTX + i] = x[i] }
+    for i in 0..64u64 { a[n + i] = a[n - 2 - i] }
+    for i in 0..CTX { st.ctx[i] = x[CHUNK - CTX + i] }
+    let frames = (a.len() - 256) / 128 + 1
+    let input = Vec.filled(frames * 256, 0.0f32)
+    for i in 0..frames { for j in 0..256u64 { input[i * 256 + j] = a[i * 128 + j] } }
+    let spec = tinyasr_blood.kernels.gemm(input, frames, v.basis, 258, 256, .None)
+    let h = Vec.filled(frames * 129, 0.0f32)
+    for i in 0..frames {
+        for k in 0..129u64 {
+            let re = spec[i * 258 + k]
+            let im = spec[i * 258 + 129 + k]
+            h[i * 129 + k] = std.f32.sqrt(re * re + im * im)
+        }
+    }
+    let ch = 129u64
+    for c in v.convs {
+        let out_t = (frames - 1) / c.stride + 1
+        let col = im2col(h, frames, ch, out_t, c.stride)
+        h = tinyasr_blood.kernels.gemm(col, out_t, c.w, c.output, c.input * 3, .Some(c.b))
+        for i in 0..h.len() { h[i] = std.f32.max(h[i], 0.0f32) }
+        frames = out_t
+        ch = c.output
+    }
+    assert frames == 1 && ch == H
+    let gi = tinyasr_blood.kernels.gemm(h, 1, v.w_ih, 4 * H, H, .Some(v.b))
+    let gh = tinyasr_blood.kernels.gemm(st.h, 1, v.w_hh, 4 * H, H, .None)
+    for j in 0..H {
+        let gate_i = tinyasr_blood.kernels.sigmoid(gi[j] + gh[j])
+        let gate_f = tinyasr_blood.kernels.sigmoid(gi[H + j] + gh[H + j])
+        let gate_c = tinyasr_blood.kernels.tanh(gi[2 * H + j] + gh[2 * H + j])
+        let gate_o = tinyasr_blood.kernels.sigmoid(gi[3 * H + j] + gh[3 * H + j])
+        st.c[j] = gate_f * st.c[j] + gate_i * gate_c
+        st.h[j] = gate_o * tinyasr_blood.kernels.tanh(st.c[j])
+    }
+    let z = v.out_b
+    for j in 0..H { z += std.f32.max(st.h[j], 0.0f32) * v.out_w[j] }
+    tinyasr_blood.kernels.sigmoid(z)
+}
+
+test "VAD state starts empty" {
+    let st = VadState.new()
+    assert st.h.len() == 128 && st.c.len() == 128 && st.ctx.len() == 64
+    for v in st.ctx { assert v == 0.0f32 }
+}
+
+test "VAD convolution columns use one sample of padding" {
+    assert im2col([1.0f32, 2.0f32], 2, 1, 2, 1) == [0.0f32, 1.0f32, 2.0f32, 1.0f32, 2.0f32, 0.0f32]
+}
+
+test "VAD rejects missing ONNX weights" {
+    let r = Vad.from_onnx([0x3au8, 0x00u8])
+    assert r.is_err()
+}
+
+priv fn push_varint(mut out: Vec<u8>, value: u64) {
+    let n = value
+    while n >= 128 {
+        out.push((n % 128).to_u8() | 128u8)
+        n >>= 7
+    }
+    out.push(n.to_u8())
+}
+
+priv fn append_field(mut out: Vec<u8>, number: u64, bytes: [u8]) {
+    push_varint(mut out, number * 8 + 2)
+    push_varint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn zero_tensor(mut graph: Vec<u8>, label: str, n: u64) {
+    let tensor = Vec.new<u8>()
+    tensor.push(8u8)
+    push_varint(mut tensor, n)
+    tensor.push(16u8)
+    tensor.push(1u8)
+    append_field(mut tensor, 8, std.bytes.of_str(label))
+    append_field(mut tensor, 9, Vec.filled(n * 4, 0u8))
+    append_field(mut graph, 5, tensor)
+}
+
+pub fn synthetic_onnx_bytes() -> Vec<u8> {
+    let graph = Vec.new<u8>()
+    zero_tensor(mut graph, "16k/stft.forward_basis_buffer", 258 * 256)
+    for i in 0..4u64 {
+        let input = if i == 0 { 129u64 } else if i == 1 { 128u64 } else { 64u64 }
+        let output = if i == 0 || i == 3 { 128u64 } else { 64u64 }
+        let name = "16k/encoder.$i.reparam_conv."
+        let wn = name.clone()
+        wn.push("weight")
+        let bn = name.clone()
+        bn.push("bias")
+        zero_tensor(mut graph, wn, output * input * 3)
+        zero_tensor(mut graph, bn, output)
+    }
+    for suffix in ["decoder.rnn.bias_ih", "decoder.rnn.bias_hh"] {
+        let name = "16k/"
+        name.push(suffix)
+        zero_tensor(mut graph, name, 4 * H)
+    }
+    for suffix in ["decoder.rnn.weight_ih", "decoder.rnn.weight_hh"] {
+        let name = "16k/"
+        name.push(suffix)
+        zero_tensor(mut graph, name, 4 * H * H)
+    }
+    zero_tensor(mut graph, "16k/decoder.decoder.2.weight", H)
+    zero_tensor(mut graph, "16k/decoder.decoder.2.bias", 1)
+    let model_bytes = Vec.new<u8>()
+    append_field(mut model_bytes, 7, graph)
+    model_bytes
+}
+
+test "zero-weight Silero model loads and advances state" {
+    let result = Vad.from_onnx(synthetic_onnx_bytes())
+    if result is .Ok(v) {
+        let st = VadState.new()
+        let audio = Vec.filled(CHUNK, 0.0f32)
+        audio[CHUNK - 1] = 0.75f32
+        assert v.chunk(mut st, audio) == 0.5f32
+        assert st.ctx[CTX - 1] == 0.75f32
+    } else { assert false }
+}

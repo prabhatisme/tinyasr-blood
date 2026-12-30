@@ -1,0 +1,749 @@
+namespace tinyasr_blood.tinypar
+
+pub const MIN_PARA_CHARS: u64 = 300
+priv const BUCKETS: u64 = 8192
+priv const EMB: u64 = 64
+priv const DIM: u64 = 160
+priv const INPUT: u64 = 223
+priv const FFN: u64 = 320
+
+pub struct TinyPar {
+    pub langs: Vec<str>
+    pub tau_pp: f32
+    pub tau_nl: f32
+    pub emb_q4: Vec<u8>
+    pub emb_sc: Vec<f32>
+    pub weights: Map<str, Vec<f32>>
+}
+
+priv fn f16(h: u16) -> f32 {
+    let sign = (h.to_u32() >> 15) << 31
+    let exp = (h.to_u32() >> 10) & 31u32
+    let mant = h.to_u32() & 1023u32
+    let bits = if exp == 0 {
+        if mant == 0 { sign }
+        else {
+            let e = 113u32
+            let m = mant
+            while m & 1024u32 == 0u32 {
+                m <<= 1
+                e -= 1
+            }
+            sign | e << 23 | (m & 1023u32) << 13
+        }
+    } else if exp == 31 { sign | 255u32 << 23 | mant << 13 }
+    else { sign | (exp + 112u32) << 23 | mant << 13 }
+    std.f32.from_bits(bits)
+}
+priv fn u32le(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24
+}
+priv fn key(pre: str, end: str) -> str {
+    let s = pre.clone()
+    s.push(end)
+    s
+}
+priv fn expected(name: str, langs: u64) -> Option<u64> {
+    if name == "lang_emb.weight" { return .Some(langs * 16) }
+    if name == "in_proj.0.weight" { return .Some(DIM * INPUT) }
+    if name == "in_proj.0.bias" || name == "in_proj.1.weight" || name == "in_proj.1.bias" { return .Some(DIM) }
+    if name == "pos_emb.weight" { return .Some(64 * DIM) }
+    if name == "head.0.weight" || name == "head.0.bias" { return .Some(2 * DIM) }
+    if name == "head.1.weight" { return .Some(DIM * 2 * DIM) }
+    if name == "head.1.bias" { return .Some(DIM) }
+    if name == "head.3.weight" { return .Some(3 * DIM) }
+    if name == "head.3.bias" { return .Some(3) }
+    for i in 0..4u64 {
+        let p = "encoder.layers.$i"
+        if name == key(p, ".self_attn.in_proj_weight") { return .Some(3 * DIM * DIM) }
+        if name == key(p, ".self_attn.in_proj_bias") { return .Some(3 * DIM) }
+        if name == key(p, ".self_attn.out_proj.weight") { return .Some(DIM * DIM) }
+        if name == key(p, ".self_attn.out_proj.bias") { return .Some(DIM) }
+        if name == key(p, ".linear1.weight") { return .Some(FFN * DIM) }
+        if name == key(p, ".linear1.bias") { return .Some(FFN) }
+        if name == key(p, ".linear2.weight") { return .Some(DIM * FFN) }
+        if name == key(p, ".linear2.bias") { return .Some(DIM) }
+        if name == key(p, ".norm1.weight") || name == key(p, ".norm1.bias") || name == key(p, ".norm2.weight") || name == key(p, ".norm2.bias") { return .Some(DIM) }
+    }
+    .None
+}
+priv fn field(c: std.json.Cursor, name: str) -> Result<std.json.Cursor, str> {
+    let .Ok(v) = try c.field(name) else { return .Err("invalid TPAR4 tensors header") }
+    .Ok(v)
+}
+priv fn string(c: std.json.Cursor) -> Result<str, str> {
+    let .Ok(v) = try c.as_str() else { return .Err("invalid TPAR4 string") }
+    .Ok(v)
+}
+priv fn number(c: std.json.Cursor) -> Result<u64, str> {
+    let .Ok(v) = try c.as_u64() else { return .Err("invalid TPAR4 number") }
+    .Ok(v)
+}
+priv fn float_or(c: std.json.Cursor, name: str, fallback: f32) -> Result<f32, str> {
+    let found = try c.opt_f64(name)
+    let .Ok(opt) = found else { return .Err("invalid TPAR4 threshold") }
+    if opt is .Some(v) { .Ok(v.to_f32()) } else { .Ok(fallback) }
+}
+pub fn TinyPar.from_bytes(data: [u8]) -> Result<TinyPar, str> {
+    if data.len() < 12 || data[0..8] != [84u8, 80u8, 65u8, 82u8, 52u8, 0u8, 0u8, 0u8] { return .Err("not a TPAR4 paragraph model") }
+    let hlen = u32le(data, 8)
+    if hlen > 1048576 || hlen > data.len() - 12 { return .Err("truncated or oversized TPAR4 header") }
+    let hdr = std.json.Cursor.new(data[12..12 + hlen])
+    let langs_cur = field(hdr, "lang_list")?
+    let langs = Vec.new<str>()
+    let i = 0u64
+    loop {
+        let .Ok(next) = try langs_cur.index(i) else { break }
+        langs.push(string(next)?)
+        i += 1
+        if i > 512 { return .Err("invalid TPAR4 lang_list") }
+    }
+    if langs.is_empty() { return .Err("invalid TPAR4 lang_list") }
+    let tau_pp = float_or(hdr, "tau_pp", 0.34f32)?
+    let tau_nl = float_or(hdr, "tau_nl", 0.45f32)?
+    if !std.f32.is_finite(tau_pp) || !std.f32.is_finite(tau_nl) { return .Err("non-finite TPAR4 thresholds") }
+    let tau_pp = std.num.clamp(tau_pp, 0.05f32, 0.95f32)
+    let tau_nl = std.num.clamp(tau_nl, 0.05f32, 0.95f32)
+    let specs = field(hdr, "tensors")?
+    let weights = Map.new<str, Vec<f32>>()
+    let emb_q4 = Vec.new<u8>()
+    let emb_sc = Vec.new<f32>()
+    let off = 12 + hlen
+    let count = 0u64
+    loop {
+        let .Ok(obj) = try specs.index(count) else { break }
+        count += 1
+        if count > 256 { return .Err("invalid TPAR4 tensor count") }
+        let name = string(field(obj, "name")?)?
+        let dtype = string(field(obj, "dtype")?)?
+        let shape = field(obj, "shape")?
+        let numel = 1u64
+        let dims = 0u64
+        loop {
+            let .Ok(dim) = try shape.index(dims) else { break }
+            let d = number(dim)?
+            if d == 0 || d > 2000000 || numel > 2000000 / d { return .Err("invalid TPAR4 tensor numel") }
+            numel *= d
+            dims += 1
+        }
+        if dims == 0 { return .Err("invalid TPAR4 tensor shape") }
+        let q4 = dtype == "q4g64"
+        if !q4 && dtype != "f16" { return .Err("unknown TPAR4 tensor dtype") }
+        let n_packed = if q4 { number(field(obj, "n_packed")?)? } else { 0u64 }
+        let n_scales = if q4 { number(field(obj, "n_scales")?)? } else { 0u64 }
+        if q4 && (n_packed > data.len() - off || n_scales > data.len() - off - n_packed) { return .Err("truncated TPAR4 tensor") }
+        let n_bytes = if q4 { n_packed + n_scales } else { number(field(obj, "n_bytes")?)? }
+        if n_bytes > data.len() - off { return .Err("truncated TPAR4 tensor") }
+        if name == "emb.weight" {
+            if !q4 || numel != BUCKETS * EMB || n_packed != BUCKETS * 32 || n_scales != BUCKETS * 2 { return .Err("truncated TPAR4 emb tensor") }
+            emb_q4 = data[off..off + n_packed].to_vec()
+            for j in 0..BUCKETS {
+                let at = off + n_packed + j * 2
+                let v = f16(data[at].to_u16() | data[at + 1].to_u16() << 8)
+                if !std.f32.is_finite(v) { return .Err("non-finite TPAR4 emb scale") }
+                emb_sc.push(v)
+            }
+        } else {
+            let vals = Vec.filled(numel, 0.0f32)
+            if q4 {
+                if n_packed < (numel + 1) / 2 || n_scales % 2 != 0 || n_scales / 2 < (numel + 63) / 64 { return .Err("truncated TPAR4 q4 tensor") }
+                let scales = Vec.filled(n_scales / 2, 0.0f32)
+                for j in 0..scales.len() {
+                    let at = off + n_packed + 2 * j
+                    scales[j] = f16(data[at].to_u16() | data[at + 1].to_u16() << 8)
+                    if !std.f32.is_finite(scales[j]) { return .Err("non-finite TPAR4 scale") }
+                }
+                for j in 0..numel {
+                    let b = data[off + j / 2]
+                    let code = if j % 2 == 0 { b & 15u8 } else { b >> 4 }
+                    vals[j] = (code.to_f32() - 8.0f32) * scales[j / 64]
+                }
+            } else {
+                if n_bytes != numel * 2 { return .Err("truncated TPAR4 f16 tensor") }
+                for j in 0..numel {
+                    let at = off + 2 * j
+                    vals[j] = f16(data[at].to_u16() | data[at + 1].to_u16() << 8)
+                    if !std.f32.is_finite(vals[j]) { return .Err("non-finite TPAR4 f16 weight") }
+                }
+            }
+            weights.insert(name, vals)
+        }
+        off += n_bytes
+    }
+    if count == 0 || emb_sc.len() != BUCKETS { return .Err("missing TPAR4 emb.weight") }
+    for name in weights.keys_view() {
+        let .Some(n) = expected(name, langs.len()) else { continue }
+        if weights.get_view(name) is .Some(v) && v.len() != n { return .Err("unexpected TPAR4 tensor size") }
+    }
+    for name in required_names() {
+        let .Some(n) = expected(name, langs.len()) else { return .Err("invalid TPAR4 tensor name") }
+        let .Some(v) = weights.get_view(name) else { return .Err("missing TPAR4 tensor") }
+        if v.len() != n { return .Err("unexpected TPAR4 tensor size") }
+    }
+    .Ok(TinyPar { langs, tau_pp, tau_nl, emb_q4, emb_sc, weights })
+}
+priv fn required_names() -> Vec<str> {
+    let names = ["lang_emb.weight", "in_proj.0.weight", "in_proj.0.bias", "in_proj.1.weight", "in_proj.1.bias", "pos_emb.weight", "head.0.weight", "head.0.bias", "head.1.weight", "head.1.bias", "head.3.weight", "head.3.bias"].to_vec()
+    for i in 0..4u64 {
+        let p = "encoder.layers.$i"
+        for end in [".self_attn.in_proj_weight", ".self_attn.in_proj_bias", ".self_attn.out_proj.weight", ".self_attn.out_proj.bias", ".linear1.weight", ".linear1.bias", ".linear2.weight", ".linear2.bias", ".norm1.weight", ".norm1.bias", ".norm2.weight", ".norm2.bias"] { names.push(key(p, end)) }
+    }
+    names
+}
+pub fn TinyPar.lang_id(m: TinyPar, code: str) -> u64 {
+    let base = code.split("-")[0].split("_")[0]
+    for i in 0..m.langs.len() { if std.text.eq_ignore_ascii_case(m.langs[i], base) { return i } }
+    0
+}
+
+priv fn lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() { std.text.push_char(mut out, std.text.lower_char(c)) }
+    out
+}
+priv fn chars(s: str) -> Vec<std.text.Char> {
+    let out = Vec.new<std.text.Char>()
+    for c in s.chars() { out.push(c) }
+    out
+}
+priv fn subchars(cs: [std.text.Char], lo: u64, hi: u64) -> str {
+    let out = ""
+    for i in lo..hi { std.text.push_char(mut out, cs[i]) }
+    out
+}
+priv fn cjk(c: std.text.Char) -> bool {
+    let n: u32 = c
+    n >= 0x3040u32 && n <= 0x30ffu32 || n >= 0x3400u32 && n <= 0x4dbfu32 || n >= 0x4e00u32 && n <= 0x9fffu32 || n >= 0xac00u32 && n <= 0xd7afu32
+}
+priv fn grams(s: str, lexical: bool) -> Set<str> {
+    let cs = chars(lower(s.trim()))
+    let out = Set.new<str>()
+    let n = if lexical { std.num.min(cs.len(), 220u64) } else { cs.len() }
+    let has_cjk = false
+    for c in cs { if cjk(c) { has_cjk = true } }
+    let size = if has_cjk { 2u64 } else if lexical { 4u64 } else { 3u64 }
+    if n < size {
+        if n > 0 { out.insert(subchars(cs, 0, n)) }
+        return out
+    }
+    for i in 0..n - size + 1 { out.insert(subchars(cs, i, i + size)) }
+    out
+}
+priv fn words(s: str) -> Set<str> {
+    let out = Set.new<str>()
+    let cur = ""
+    let length = 0u64
+    for c in lower(s).chars() {
+        if std.text.is_alphanumeric(c) || c == 95u32 {
+            std.text.push_char(mut cur, c)
+            length += 1
+        } else {
+            if length >= 3 { out.insert(cur.clone()) }
+            cur = ""
+            length = 0
+        }
+    }
+    if length >= 3 { out.insert(cur) }
+    out
+}
+priv fn jaccard(a: Set<str>, b: Set<str>) -> f32 {
+    if a.is_empty() || b.is_empty() { return 0.0f32 }
+    let inter = 0u64
+    for item in a.items_view() { if b.contains(item) { inter += 1 } }
+    inter.to_f32() / (a.len() + b.len() - inter).to_f32()
+}
+priv fn union(mut out: Set<str>, other: Set<str>) {
+    for x in other.items_view() { out.insert(x.clone()) }
+}
+@overflow(wrap)
+priv fn hash(s: str) -> u64 {
+    let h = 2166136261u32
+    for b in std.bytes.of_str(s) { h = (h ^ b.to_u32()) * 16777619u32 }
+    h.to_u64() % BUCKETS
+}
+priv fn embed(m: TinyPar, s: str) -> Vec<f32> {
+    let cs = chars(lower(s.trim()))
+    let padded = Vec.new<std.text.Char>()
+    padded.push(chars(" ")[0])
+    for c in cs { padded.push(c) }
+    padded.push(chars(" ")[0])
+    let has_cjk = false
+    for c in padded { if cjk(c) { has_cjk = true } }
+    let size = if has_cjk { 2u64 } else { 3u64 }
+    let out = Vec.filled(EMB, 0.0f32)
+    let count = 0u64
+    if padded.len() < size {
+        let bucket = hash(subchars(padded, 0, padded.len()))
+        for j in 0..EMB {
+            let b = m.emb_q4[bucket * 32 + j / 2]
+            let q = if j % 2 == 0 { b & 15u8 } else { b >> 4 }
+            out[j] += (q.to_f32() - 8.0f32) * m.emb_sc[bucket]
+        }
+        return out
+    }
+    for i in 0..padded.len() - size + 1 {
+        let bucket = hash(subchars(padded, i, i + size))
+        for j in 0..EMB {
+            let b = m.emb_q4[bucket * 32 + j / 2]
+            let q = if j % 2 == 0 { b & 15u8 } else { b >> 4 }
+            out[j] += (q.to_f32() - 8.0f32) * m.emb_sc[bucket]
+        }
+        count += 1
+    }
+    for j in 0..EMB { out[j] /= count.to_f32() }
+    out
+}
+priv fn weight(m: TinyPar, name: str) -> Vec<f32> { m.weights.get_cloned(name).unwrap_or([]) }
+priv fn linear(m: TinyPar, x: [f32], rows: u64, name: str, bias: str, n: u64, k: u64) -> Vec<f32> {
+    let .Some(w) = m.weights.get_view(name) else { return [] }
+    let .Some(b) = m.weights.get_view(bias) else { return [] }
+    tinyasr_blood.kernels.gemm(x, rows, w.view_of(), n, k, .Some(b.view_of()))
+}
+priv fn normalize(x: [f32], rows: u64, d: u64, w: [f32], b: [f32]) -> Vec<f32> {
+    let out = Vec.filled(rows * d, 0.0f32)
+    for i in 0..rows {
+        let v = tinyasr_blood.kernels.layernorm(x[i * d..(i + 1) * d], w, b, 0.00001f32)
+        for j in 0..d { out[i * d + j] = v[j] }
+    }
+    out
+}
+priv fn gelu(x: f32) -> f32 {
+    0.5f32 * x * (1.0f32 + std.f32.tanh(0.7978845608f32 * (x + 0.044715f32 * x * x * x)))
+}
+priv fn features(m: TinyPar, sents: [str], pauses: [Option<f32>], lang: str) -> Vec<f32> {
+    let n = sents.len()
+    let out = Vec.filled(n * INPUT, 0.0f32)
+    let lexical = Vec.new<Set<str>>()
+    let wordsets = Vec.new<Set<str>>()
+    for s in sents {
+        lexical.push(grams(s, true))
+        wordsets.push(words(s))
+    }
+    let lang_emb = weight(m, "lang_emb.weight")
+    let lid = m.lang_id(lang)
+    for i in 0..n {
+        let s = sents[i]
+        let cs = chars(s)
+        let head = subchars(cs, 0, std.num.min(cs.len(), 24u64))
+        let body = subchars(cs, 0, std.num.min(cs.len(), 220u64))
+        let tail = subchars(cs, if cs.len() > 20 { cs.len() - 20 } else { 0u64 }, cs.len())
+        for slot in 0..3u64 {
+            let e = embed(m, if slot == 0 { head } else if slot == 1 { body } else { tail })
+            for j in 0..EMB { out[i * INPUT + slot * EMB + j] = e[j] }
+        }
+        let sc = i * INPUT + 3 * EMB
+        out[sc] = std.f32.ln(1.0f32 + cs.len().to_f32()) / 5.0f32
+        out[sc + 1] = std.f32.ln(1.0f32 + std.text.split_whitespace(s).len().to_f32()) / 4.0f32
+        let last: std.text.Char = if cs.is_empty() { chars(" ")[0] } else { cs[cs.len() - 1] }
+        let first: std.text.Char = if cs.is_empty() { chars(" ")[0] } else { cs[0] }
+        if last == 63u32 || last == 0x61fu32 || last == 0xff1fu32 { out[sc + 2] = 1.0f32 }
+        if last == 33u32 || last == 0xff01u32 { out[sc + 3] = 1.0f32 }
+        if last == 58u32 { out[sc + 4] = 1.0f32 }
+        if s.ends_with("...") || s.ends_with("…") { out[sc + 5] = 1.0f32 }
+        for c in cs { if c >= 48u32 && c <= 57u32 { out[sc + 6] = 1.0f32 } }
+        if first == 34u32 || first == 39u32 || first == 0xabu32 || first == 0x201cu32 || first == 0x2014u32 || first == 45u32 { out[sc + 7] = 1.0f32 }
+        if i > 0 {
+            out[sc + 8] = jaccard(lexical[i - 1], lexical[i])
+            out[sc + 12] = jaccard(wordsets[i - 1], wordsets[i])
+            let prev2 = Set.new<str>()
+            union(mut prev2, lexical[i - 1])
+            if i >= 2 { union(mut prev2, lexical[i - 2]) }
+            out[sc + 9] = jaccard(prev2, lexical[i])
+            let prev3 = Set.new<str>()
+            for j in if i > 3 { i - 3 } else { 0u64 }..i { union(mut prev3, lexical[j]) }
+            out[sc + 10] = jaccard(prev3, lexical[i])
+        }
+        if i + 1 < n { out[sc + 11] = jaccard(lexical[i], lexical[i + 1]) }
+        if i > 0 && i < pauses.len() && pauses[i] is .Some(sec) {
+            out[sc + 13] = std.num.clamp(sec, 0.0f32, 4.0f32) / 4.0f32
+            out[sc + 14] = 1.0f32
+        }
+        for j in 0..16u64 { out[i * INPUT + 3 * EMB + 15 + j] = lang_emb[lid * 16 + j] }
+    }
+    out
+}
+pub fn TinyPar.predict_probs(m: TinyPar, sents: [str], pauses: [Option<f32>], lang: str) -> Vec<(f32, f32, f32)> {
+    let n = sents.len()
+    let out = Vec.new<(f32, f32, f32)>()
+    if n == 0 { return out }
+    let feat = features(m, sents, pauses, lang)
+    let lin = linear(m, feat, n, "in_proj.0.weight", "in_proj.0.bias", DIM, INPUT)
+    let h = normalize(lin, n, DIM, weight(m, "in_proj.1.weight"), weight(m, "in_proj.1.bias"))
+    let pos = weight(m, "pos_emb.weight")
+    for i in 0..n {
+        for j in 0..DIM { h[i * DIM + j] = gelu(h[i * DIM + j]) + pos[std.num.min(i, 63u64) * DIM + j] }
+    }
+    for l in 0..4u64 {
+        let p = "encoder.layers.$l"
+        let normalized = normalize(h, n, DIM, weight(m, key(p, ".norm1.weight")), weight(m, key(p, ".norm1.bias")))
+        let qkv = linear(m, normalized, n, key(p, ".self_attn.in_proj_weight"), key(p, ".self_attn.in_proj_bias"), 3 * DIM, DIM)
+        let attn = Vec.filled(n * DIM, 0.0f32)
+        for head in 0..4u64 {
+            for i in 0..n {
+                let scores = Vec.filled(n, 0.0f32)
+                for j in 0..n {
+                    for d in 0..40u64 { scores[j] += qkv[i * 3 * DIM + head * 40 + d] * qkv[j * 3 * DIM + DIM + head * 40 + d] }
+                    scores[j] /= std.f32.sqrt(40.0f32)
+                }
+                let prob = tinyasr_blood.kernels.softmax(scores)
+                for j in 0..n {
+                    for d in 0..40u64 { attn[i * DIM + head * 40 + d] += prob[j] * qkv[j * 3 * DIM + 2 * DIM + head * 40 + d] }
+                }
+            }
+        }
+        let projection = linear(m, attn, n, key(p, ".self_attn.out_proj.weight"), key(p, ".self_attn.out_proj.bias"), DIM, DIM)
+        for i in 0..h.len() { h[i] += projection[i] }
+        let normalized2 = normalize(h, n, DIM, weight(m, key(p, ".norm2.weight")), weight(m, key(p, ".norm2.bias")))
+        let hidden = linear(m, normalized2, n, key(p, ".linear1.weight"), key(p, ".linear1.bias"), FFN, DIM)
+        for i in 0..hidden.len() { hidden[i] = gelu(hidden[i]) }
+        let projection2 = linear(m, hidden, n, key(p, ".linear2.weight"), key(p, ".linear2.bias"), DIM, FFN)
+        for i in 0..h.len() { h[i] += projection2[i] }
+    }
+    let pairs = Vec.filled(n * 2 * DIM, 0.0f32)
+    for i in 0..n {
+        let prev = if i == 0 { 0u64 } else { i - 1 }
+        for j in 0..DIM {
+            pairs[i * 2 * DIM + j] = h[prev * DIM + j]
+            pairs[i * 2 * DIM + DIM + j] = h[i * DIM + j]
+        }
+    }
+    let normalized = normalize(pairs, n, 2 * DIM, weight(m, "head.0.weight"), weight(m, "head.0.bias"))
+    let h1 = linear(m, normalized, n, "head.1.weight", "head.1.bias", DIM, 2 * DIM)
+    for i in 0..h1.len() { h1[i] = gelu(h1[i]) }
+    let logits = linear(m, h1, n, "head.3.weight", "head.3.bias", 3, DIM)
+    for i in 0..n {
+        let p = tinyasr_blood.kernels.softmax(logits[i * 3..i * 3 + 3])
+        out.push((p[0], p[1], p[2]))
+    }
+    out
+}
+
+priv fn put_u32(mut b: Vec<u8>, n: u32) {
+    b.push((n & 255u32).to_u8())
+    b.push(((n >> 8) & 255u32).to_u8())
+    b.push(((n >> 16) & 255u32).to_u8())
+    b.push((n >> 24).to_u8())
+}
+pub fn synthetic_bytes() -> Vec<u8> {
+    let body = Vec.new<u8>()
+    let header = "{\"lang_list\":[\"unk\",\"en\"],\"tau_pp\":0.34,\"tau_nl\":0.45,\"tensors\":["
+    header.push("{\"name\":\"emb.weight\",\"dtype\":\"q4g64\",\"shape\":[8192,64],\"n_packed\":262144,\"n_scales\":16384}")
+    body.push_bytes(Vec.filled(BUCKETS * 32, 136u8))
+    for _ in 0..BUCKETS {
+        body.push(0u8)
+        body.push(60u8)
+    }
+    for name in required_names() {
+        let n = expected(name, 2).unwrap_or(0)
+        if name == "head.3.weight" {
+            header.push(",{\"name\":\"$name\",\"dtype\":\"q4g64\",\"shape\":[$n],\"n_packed\":${n / 2},\"n_scales\":${((n + 63) / 64) * 2}}")
+            body.push_bytes(Vec.filled(n / 2, 136u8))
+            for _ in 0..(n + 63) / 64 {
+                body.push(0u8)
+                body.push(60u8)
+            }
+        } else {
+            header.push(",{\"name\":\"$name\",\"dtype\":\"f16\",\"shape\":[$n],\"n_bytes\":${n * 2}}")
+            let bits: u16 = if name.ends_with("norm1.weight") || name.ends_with("norm2.weight") || name == "in_proj.1.weight" || name == "head.0.weight" { 15360u16 } else { 0u16 }
+            for _ in 0..n {
+                body.push((bits & 255u16).to_u8())
+                body.push((bits >> 8).to_u8())
+            }
+        }
+    }
+    header.push("]}")
+    let out = std.bytes.of_str("TPAR4\u{0}\u{0}\u{0}")
+    put_u32(mut out, header.len().to_u32())
+    out.push_bytes(std.bytes.of_str(header))
+    out.push_bytes(body)
+    out
+}
+
+test "TPAR4 synthetic model loads and predicts normalized breaks" {
+    let .Ok(p) = TinyPar.from_bytes(synthetic_bytes()) else {
+        assert false
+        return
+    }
+    assert p.lang_id("en-US") == 1
+    assert p.lang_id("EN") == 1
+    assert p.lang_id("xx") == 0
+    let probs = p.predict_probs(["Hello world.", "Another sentence."], [.None, .Some(1.0f32)], "en")
+    assert probs.len() == 2
+    for v in probs {
+        assert std.f32.abs(v.0 + v.1 + v.2 - 1.0f32) < 0.00001f32
+        assert std.f32.abs(v.0 - 1.0f32 / 3.0f32) < 0.00001f32
+    }
+}
+test "TPAR4 rejects damaged in memory bytes" {
+    assert TinyPar.from_bytes([]).is_err()
+    let b = synthetic_bytes()
+    assert TinyPar.from_bytes(b[0..100]).is_err()
+    assert TinyPar.from_bytes(b[0..b.len() - 1]).is_err()
+    let hdr = "{\"lang_list\":[\"unk\"],\"tensors\":[{\"name\":\"x\",\"dtype\":\"q4g64\",\"shape\":[64,64],\"n_packed\":2048,\"n_scales\":0}]}"
+    let bad = std.bytes.of_str("TPAR4\u{0}\u{0}\u{0}")
+    put_u32(mut bad, hdr.len().to_u32())
+    bad.push_bytes(std.bytes.of_str(hdr))
+    bad.push_bytes(Vec.filled(2048, 0u8))
+    assert TinyPar.from_bytes(bad).is_err()
+}
+
+priv fn ends(s: str) -> bool {
+    let cs = chars(s.trim())
+    let end = cs.len()
+    while end > 0 {
+        let c = cs[end - 1]
+        if c == 34u32 || c == 39u32 || c == 0xbbu32 || c == 0x201du32 || c == 41u32 || c == 93u32 { end -= 1 }
+        else { break }
+    }
+    if end == 0 { return false }
+    let text = subchars(cs, 0, end)
+    if text.ends_with("...") || text.ends_with("…") { return false }
+    let c = cs[end - 1]
+    c == 46u32 || c == 33u32 || c == 63u32 || c == 0x3002u32 || c == 0xff1fu32 || c == 0xff01u32 || c == 0x61fu32 || c == 0x964u32 || c == 0x965u32 || c == 0x17d4u32 || c == 0x17d5u32 || c == 0x1362u32 || c == 0x589u32 || c == 0x6d4u32 || c == 0xf0du32
+}
+priv fn begins_lower(s: str) -> bool {
+    for c in s.chars() {
+        if std.text.is_alphabetic(c) { return std.text.lower_char(c) == c && std.text.upper_char(c) != c }
+    }
+    false
+}
+pub fn split_sentences(ws: [tinyasr_blood.Word]) -> Vec<Vec<tinyasr_blood.Word>> {
+    let clean = Vec.new<tinyasr_blood.Word>()
+    for w in ws { if w.text != "\n" && w.text != "\n\n" { clean.push(w.clone()) } }
+    let out = Vec.new<Vec<tinyasr_blood.Word>>()
+    let cur = Vec.new<tinyasr_blood.Word>()
+    for i in 0..clean.len() {
+        let stop = ends(clean[i].text) && (i + 1 == clean.len() || !begins_lower(clean[i + 1].text))
+        cur.push(clean[i].clone())
+        if stop { out.push(std.mem.take(mut cur)) }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+pub fn join_words(ws: [tinyasr_blood.Word]) -> str {
+    let out = ""
+    for w in ws {
+        if w.text == "\n" || w.text == "\n\n" { continue }
+        if !out.is_empty() && !w.join { out.push(" ") }
+        out.push(w.text)
+    }
+    out
+}
+pub struct ParaState {
+    pub history: Vec<str>
+    pub para_sents: u64
+    pub para_chars: u64
+    pub total_chars: u64
+    pub prev_ended: bool
+}
+pub fn ParaState.new() -> ParaState { ParaState { history: [], para_sents: 0, para_chars: 0, total_chars: 0, prev_ended: true } }
+pub fn ParaState.split_texts(ws: [tinyasr_blood.Word]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in split_sentences(ws) {
+        let s = join_words(part)
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+pub fn ParaState.reads_lookahead(st: ParaState, ws: [tinyasr_blood.Word]) -> bool {
+    let first = st.history.is_empty()
+    let prev = st.prev_ended
+    let total = st.total_chars
+    for part in split_sentences(ws) {
+        let s = join_words(part)
+        if s.is_empty() { continue }
+        total += std.text.char_count(s)
+        let merge = !first && (!prev || begins_lower(s))
+        first = false
+        prev = ends(part[part.len() - 1].text)
+        if !merge && total >= MIN_PARA_CHARS { return true }
+    }
+    false
+}
+priv fn break_word(at: f32, two: bool) -> tinyasr_blood.Word {
+    tinyasr_blood.Word { text: if two { "\n\n" } else { "\n" }, start: at, end: at, join: true }
+}
+pub fn ParaState.format_piece(mut st: ParaState, para: TinyPar, ws: [tinyasr_blood.Word], lookahead: [str], lang: str) -> Vec<tinyasr_blood.Word> {
+    let pieces = split_sentences(ws)
+    let texts = Vec.new<str>()
+    for p in pieces { texts.push(join_words(p)) }
+    let out = Vec.new<tinyasr_blood.Word>()
+    for si in 0..pieces.len() {
+        let part = pieces[si].clone()
+        let s = texts[si].clone()
+        if s.is_empty() {
+            for w in part { out.push(w.clone()) }
+            continue
+        }
+        let terminal = ends(part[part.len() - 1].text)
+        let length = std.text.char_count(s)
+        st.total_chars += length
+        if st.history.is_empty() {
+            st.history.push(s)
+            st.para_sents = 1
+            st.para_chars = length
+            st.prev_ended = terminal
+            for w in part { out.push(w.clone()) }
+            continue
+        }
+        if !st.prev_ended || begins_lower(s) {
+            let at = st.history.len() - 1
+            if !part[0].join { st.history[at].push(" ") }
+            st.history[at].push(s)
+            st.para_chars += length
+            st.prev_ended = terminal
+            for w in part { out.push(w.clone()) }
+            continue
+        }
+        if st.history.len() >= 44 { st.history = st.history.slice(1, st.history.len()) }
+        let current = st.history.len()
+        st.history.push(s)
+        st.prev_ended = terminal
+        if st.total_chars < MIN_PARA_CHARS {
+            st.para_sents += 1
+            st.para_chars += length
+            for w in part { out.push(w.clone()) }
+            continue
+        }
+        let refs = st.history.clone()
+        for j in si + 1..texts.len() { if !texts[j].is_empty() && refs.len() < 64 { refs.push(texts[j].clone()) } }
+        for la in lookahead { if !la.is_empty() && refs.len() < 64 { refs.push(la.clone()) } }
+        let pauses: Vec<Option<f32>> = Vec.filled(refs.len(), .None)
+        let probs = para.predict_probs(refs, pauses, lang)
+        let pr = probs[current]
+        let tau = std.f32.max(para.tau_pp, 0.5f32)
+        let brk = if pr.1 >= para.tau_nl && pr.1 >= pr.2 { 1u8 } else if pr.2 >= tau { 2u8 } else { 0u8 }
+        if brk == 2 && (st.para_sents < 2 || st.para_chars < 180) { brk = 0 }
+        if brk == 0 && st.para_sents >= 8 && pr.2 >= 0.22f32 { brk = 2 }
+        if brk == 0 {
+            st.para_sents += 1
+            st.para_chars += length
+            for w in part { out.push(w.clone()) }
+        } else {
+            st.para_sents = 1
+            st.para_chars = length
+            out.push(break_word(part[0].start, brk == 2))
+            for j in 0..part.len() {
+                let w = part[j].clone()
+                if j == 0 { w.join = true }
+                out.push(w)
+            }
+        }
+    }
+    out
+}
+pub fn TinyPar.format_all(m: TinyPar, pieces: [Vec<tinyasr_blood.Word>], lang: str) -> Vec<tinyasr_blood.Word> {
+    let flattened = Vec.new<tinyasr_blood.Word>()
+    for piece in pieces { for w in piece { flattened.push(w.clone()) } }
+    let sentences = split_sentences(flattened)
+    let n = sentences.len()
+    if n == 0 { return [] }
+    let texts = Vec.new<str>()
+    let total = 0u64
+    for p in sentences {
+        let s = join_words(p)
+        total += std.text.char_count(s)
+        texts.push(s)
+    }
+    if n == 1 || total < MIN_PARA_CHARS {
+        let out = Vec.new<tinyasr_blood.Word>()
+        for sentence in sentences { for w in sentence { out.push(w.clone()) } }
+        return out
+    }
+    let probs = Vec.filled(n, (1.0f32, 0.0f32, 0.0f32))
+    let start = 0u64
+    while start < n {
+        let end = std.num.min(start + 60, n)
+        let refs = texts.slice(start, end)
+        let pauses: Vec<Option<f32>> = Vec.filled(end - start, .None)
+        let pr = m.predict_probs(refs, pauses, lang)
+        let write_from = if start == 0 { 1u64 } else { std.num.min(4u64, pr.len()) }
+        for i in write_from..pr.len() { probs[start + i] = pr[i] }
+        if end == n { break }
+        start += 56
+    }
+    let marks = Vec.filled(n, 0u8)
+    let tau = std.f32.max(m.tau_pp, 0.5f32)
+    for i in 1..n {
+        if probs[i].1 >= m.tau_nl && probs[i].1 >= probs[i].2 { marks[i] = 1u8 }
+        else if probs[i].2 >= tau { marks[i] = 2u8 }
+    }
+    let last = 0u64
+    for i in 1..n {
+        if marks[i] == 2 {
+            let count = 0u64
+            for j in last..i { count += std.text.char_count(texts[j]) }
+            if i - last < 2 || count < 180 { marks[i] = 0 }
+            else { last = i }
+        } else if marks[i] == 1 { last = i }
+    }
+    last = 0
+    let i = 1u64
+    while i < n {
+        if marks[i] != 0 {
+            last = i
+            i += 1
+            continue
+        }
+        if i - last >= 8 {
+            let best = last + 3
+            for j in best + 1..i + 1 { if probs[j].2 > probs[best].2 { best = j } }
+            if probs[best].2 >= 0.22f32 {
+                marks[best] = 2u8
+                last = best
+                i = best + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    let out = Vec.new<tinyasr_blood.Word>()
+    for i in 0..n {
+        if i > 0 && marks[i] != 0 {
+            out.push(break_word(sentences[i][0].start, marks[i] == 2))
+        }
+        for j in 0..sentences[i].len() {
+            let w = sentences[i][j].clone()
+            if j == 0 && i > 0 && marks[i] != 0 { w.join = true }
+            out.push(w)
+        }
+    }
+    out
+}
+
+test "paragraph formatting preserves a sentence across pieces" {
+    let .Ok(p) = TinyPar.from_bytes(synthetic_bytes()) else {
+        assert false
+        return
+    }
+    let a = [tinyasr_blood.Word { text: "And", start: 0.0f32, end: 0.1f32, join: false }, tinyasr_blood.Word { text: "you", start: 0.1f32, end: 0.2f32, join: false }]
+    let b = [tinyasr_blood.Word { text: "continue.", start: 0.2f32, end: 0.3f32, join: false }]
+    let all = p.format_all([a.to_vec(), b.to_vec()], "en")
+    assert all.len() == 3
+    let st = ParaState.new()
+    assert !st.reads_lookahead(a)
+    assert st.format_piece(p, a, [], "en").len() == 2
+    assert st.format_piece(p, b, [], "en").len() == 1
+}
+test "paragraph line breaks follow model scores after minimum length" {
+    let .Ok(p) = TinyPar.from_bytes(synthetic_bytes()) else {
+        assert false
+        return
+    }
+    p.weights.insert("head.3.bias", [0.0f32, 3.0f32, 0.0f32])
+    let sentence = ""
+    for _ in 0..20u64 { sentence.push("A longer thought ") }
+    sentence.push("ends.")
+    let a = tinyasr_blood.Word { text: sentence.clone(), start: 0.0f32, end: 1.0f32, join: false }
+    let b = tinyasr_blood.Word { text: sentence.clone(), start: 1.0f32, end: 2.0f32, join: false }
+    let pieces = [[a.clone()].to_vec(), [b.clone()].to_vec()]
+    let all = p.format_all(pieces, "en")
+    assert all.len() == 3
+    assert all[1].text == "\n"
+    assert all[2].join
+    let st = ParaState.new()
+    assert st.format_piece(p, [a], [], "en").len() == 1
+    let next = st.format_piece(p, [b], [], "en")
+    assert next.len() == 2
+    assert next[0].text == "\n"
+}

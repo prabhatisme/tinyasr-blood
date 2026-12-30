@@ -1,0 +1,148 @@
+namespace tinyasr_blood
+
+priv fn read_u32_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1].to_u64() << 8) | (b[off + 2].to_u64() << 16) | (b[off + 3].to_u64() << 24)
+}
+
+priv fn read_i16_le(b: [u8], off: u64) -> i64 {
+    let raw = b[off].to_u64() | (b[off + 1].to_u64() << 8)
+    if raw >= 32768 { raw.to_i64() - 65536 } else { raw.to_i64() }
+}
+
+priv fn read_wav_f32(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let off = 12u64
+    while off + 8 <= data.len() {
+        let is_data = data[off] == 100u8 && data[off + 1] == 97u8 && data[off + 2] == 116u8 && data[off + 3] == 97u8
+        let size = read_u32_le(data, off + 4)
+        off += 8
+        if is_data {
+            let end = if off + size < data.len() { off + size } else { data.len() }
+            let samples = (end - off) / 2
+            let out = Vec.with_capacity<f32>(samples)
+            for i in 0..samples {
+                let s = read_i16_le(data, off + i * 2)
+                out.push(s.to_f32() / 32768.0f32)
+            }
+            return out
+        }
+        off += size + (size & 1)
+    }
+    []
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let out = s.clone()
+    out.push("\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            write_line("usage: tinyasr_bench_blood <asr.tzf> <vad.onnx> <clip.wav> [lang] [beam]")
+            return 2u8
+        }
+        let asr_path = args[0]
+        let vad_path = args[1]
+        let wav_path = args[2]
+        let lang = if args.len() >= 4 { args[3] } else { "en" }
+        let beam = if args.len() >= 5 { std.num.parse_u64(args[4]) ?? 1 } else { 1u64 }
+
+        let t_load0 = std.sys.Clock.now()
+        let models_res = Models.load_file(asr_path, vad_path)
+        let .Ok(models) = models_res else {
+            if models_res is .Err(msg) {
+                let line = "ERROR=model_load: "
+                line.push(msg)
+                write_line(line)
+            }
+            return 1u8
+        }
+        let t_load1 = std.sys.Clock.now()
+        let load_ms = (t_load1 - t_load0).to_f64() / 1000000.0f64
+
+        let audio = read_wav_f32(wav_path) catch {
+            std.sys.IoError { .. } => {
+                write_line("ERROR=wav_read_failed")
+                return 1u8
+            }
+        }
+        let dur_s = audio.len().to_f64() / SAMPLE_RATE.to_f64()
+
+        // Fbank summary
+        let fb = tinyasr_blood.fbank.Fbank.new()
+        let n_frames = tinyasr_blood.fbank.Fbank.num_frames(audio.len())
+        let feats = fb.frames(audio, 0, n_frames)
+        let fbank_sum = 0.0f64
+        for v in feats { fbank_sum += v.to_f64() }
+
+        // VAD per 512-sample chunk
+        let vad_bytes = std.sys.Fs.read(vad_path) catch {
+            std.sys.IoError { .. } => {
+                write_line("ERROR=vad_read_failed")
+                return 1u8
+            }
+        }
+        let .Ok(vad) = tinyasr_blood.vad.Vad.from_onnx(vad_bytes) else {
+            write_line("ERROR=vad_parse_failed")
+            return 1u8
+        }
+        let vst = tinyasr_blood.vad.VadState.new()
+        let vad_probs: Vec<f32> = []
+        let idx = 0u64
+        while idx + 512 <= audio.len() {
+            vad_probs.push(vad.chunk(mut vst, audio[idx..idx + 512]))
+            idx += 512
+        }
+
+        // Offline Transcription
+        let t_dec0 = std.sys.Clock.now()
+        let .Ok(tr) = Transcription.new(models, lang, beam) else {
+            write_line("ERROR=transcription_new_failed")
+            return 1u8
+        }
+        tr.push(audio)
+        tr.finish()
+        let words: Vec<Word> = []
+        while true {
+            let .Some(piece) = tr.next() else { break }
+            for w in piece { words.push(w.clone()) }
+        }
+        let t_dec1 = std.sys.Clock.now()
+        let dec_s = (t_dec1 - t_dec0).to_f64() / 1000000000.0f64
+        let rtf = if dur_s > 0.0f64 { dec_s / dur_s } else { 0.0f64 }
+
+        let langs_line = "LANGS="
+        let ls = models.langs()
+        for i in 0..ls.len() {
+            if i > 0 { langs_line.push(",") }
+            langs_line.push(ls[i])
+        }
+        write_line(langs_line)
+        write_line("CHUNK_MS=${models.chunk_ms()}")
+        write_line("AUDIO_SAMPLES=${audio.len()} AUDIO_DUR_S=${dur_s}")
+        write_line("FBANK_FRAMES=${n_frames} FBANK_SUM=${fbank_sum}")
+        write_line("LOAD_MS=${load_ms}")
+        write_line("DECODE_S=${dec_s} RTF=${rtf}")
+        write_line("VAD_COUNT=${vad_probs.len()}")
+        let vp_line = "VAD_PROBS="
+        for i in 0..vad_probs.len() {
+            if i > 0 { vp_line.push(",") }
+            vp_line.push("${vad_probs[i]}")
+        }
+        write_line(vp_line)
+        write_line("WORD_COUNT=${words.len()}")
+        let text = ""
+        for i in 0..words.len() {
+            if i > 0 && !words[i].join { text.push(" ") }
+            text.push(words[i].text)
+        }
+        write_line("TRANSCRIPT=${text}")
+        for w in words {
+            write_line("WORD ${w.start} ${w.end} ${w.join} ${w.text}")
+        }
+        0u8
+    }
+}
