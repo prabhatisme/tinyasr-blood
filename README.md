@@ -10,8 +10,8 @@ Zero external dependencies · Real-model exact transcript parity · Native `std.
 
 <p>
   <img src="https://img.shields.io/badge/Blood-v0.0.28%20(pre--alpha)-F43F5E?style=flat-square" alt="Blood v0.0.28" />
-  <img src="https://img.shields.io/badge/tests-64%20passed-10B981?style=flat-square" alt="64 tests passed" />
-  <img src="https://img.shields.io/badge/RTF%20(M1)-0.425%20(2.4x%20RT)-38BDF8?style=flat-square" alt="RTF 0.425" />
+  <img src="https://img.shields.io/badge/tests-69%20passed-10B981?style=flat-square" alt="69 tests passed" />
+  <img src="https://img.shields.io/badge/RTF%20(M1)-0.374%20(2.7x%20RT)-38BDF8?style=flat-square" alt="RTF 0.374" />
   <img src="https://img.shields.io/badge/binary-715%20KiB%20stripped-F59E0B?style=flat-square" alt="715 KiB stripped" />
   <img src="https://img.shields.io/badge/dependencies-zero-64748B?style=flat-square" alt="Zero dependencies" />
   <img src="https://img.shields.io/badge/upstream-c2e03f2-0F172A?style=flat-square" alt="Upstream commit" />
@@ -27,10 +27,10 @@ Zero external dependencies · Real-model exact transcript parity · Native `std.
 
 `tinyasr_blood` is a full, working port of the core `dkaraush/tinyasr` speech recognition engine into Blood v0.0.28, tested end-to-end against real quantized Zipformer2 weights (`en-es-it-pt.tzf`, 35 MB) and `silero_vad.onnx` (2.1 MB) on an 8 GB Apple M1 Mac.
 
-- **6,759 lines** across 15 `.blood` files (vs. **16,856 lines** in upstream Rust `src/`)
-- **64 / 64** unit and integration tests passing
-- **11.1x speedup** after moving from scalar `quant_gemm` (24.60 s, RTF 4.715) to Blood's native `std.simd.i8x16.sdot` (2.22 s, RTF 0.425)
-- **Exact transcript parity** on both tested real speech clips against upstream Rust
+- **7,139 lines** across 15 `.blood` files (vs. **16,856 lines** in upstream Rust `src/`)
+- **69 / 69** unit and integration tests passing
+- **12.6x speedup** after moving from scalar `quant_gemm` (24.60 s, RTF 4.715) to 4-row tiled `std.simd.i8x32.sdot` / `i8x16.sdot` (1.95 s, RTF 0.374)
+- **Exact transcript and word-timestamp parity** on both tested real speech clips against upstream Rust
 - **715 KiB stripped binary** vs. Rust's **889 KiB** (**19.6% smaller**)
 
 ## Architecture & Real-Model Parity
@@ -50,11 +50,11 @@ Single-thread release builds on **Apple M1 (8 GB RAM, macOS 27.4, arm64)** using
 | Clip | Implementation | Decode (s) | RTF | Peak RSS | Transcript Match |
 | --- | --- | ---: | ---: | ---: | --- |
 | `clip1.wav` (5.22 s) | Rust default NEON (`sdot`) | 0.135 | 0.026 | 82.0 MiB | Baseline |
-| `clip1.wav` (5.22 s) | **Blood v0.0.28 (`i8x16.sdot`)** | **2.218** | **0.425** | 358.7 MiB | **Exact** |
+| `clip1.wav` (5.22 s) | **Blood v0.0.28 (tiled `i8x32.sdot`)** | **1.954** | **0.374** | 300.8 MiB | **Exact + TS** |
 | `clip1.wav` (5.22 s) | Rust scalar (`TINYASR_KERNEL=scalar`) | 11.030 | 2.114 | 82.5 MiB | Exact |
 | `clip1.wav` (5.22 s) | Blood v0.0.28 (scalar quant GEMM) | 24.604 | 4.715 | 247.4 MiB | Exact |
 | `clip2.wav` (6.09 s) | Rust default NEON (`sdot`) | 0.157 | 0.026 | 84.5 MiB | Baseline |
-| `clip2.wav` (6.09 s) | **Blood v0.0.28 (`i8x16.sdot`)** | **2.554** | **0.419** | 363.7 MiB | **Exact** |
+| `clip2.wav` (6.09 s) | **Blood v0.0.28 (tiled `i8x32.sdot`)** | **2.236** | **0.367** | 307.2 MiB | **Exact + TS** |
 | `clip2.wav` (6.09 s) | Rust scalar (`TINYASR_KERNEL=scalar`) | 12.671 | 2.080 | 85.1 MiB | Exact |
 | `clip2.wav` (6.09 s) | Blood v0.0.28 (scalar quant GEMM) | 28.305 | 4.646 | 252.8 MiB | Exact |
 

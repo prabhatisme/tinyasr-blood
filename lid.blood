@@ -4,6 +4,7 @@ pub const SAMPLE_RATE: u32 = 16000
 priv const FFT: u64 = 400
 priv const HOP: u64 = 160
 priv const BINS: u64 = 201
+priv const CONV_FFT: u64 = 1024
 priv const MAX_SAMPLES: u64 = 480000
 
 @derive(Copy) pub enum Mode {
@@ -345,39 +346,109 @@ priv fn positions(t: u64, d: u64) -> Vec<f32> {
     }
     out
 }
+// In-place radix-2 transform. The inverse uses the opposite sign and 1/N scaling.
+priv fn fft1024(mut re: Vec<f64>, mut im: Vec<f64>, inverse: bool) {
+    let j = 0u64
+    for i in 1..CONV_FFT {
+        let bit = CONV_FFT >> 1
+        while j & bit != 0 { j ^= bit
+            bit >>= 1 }
+        j |= bit
+        if i < j {
+            let v = re[i]
+            re[i] = re[j]
+            re[j] = v
+            let v = im[i]
+            im[i] = im[j]
+            im[j] = v
+        }
+    }
+    let len = 2u64
+    while len <= CONV_FFT {
+        let angle = (if inverse { 1.0f64 } else { -1.0f64 }) * std.f64.TAU / len.to_f64()
+        let c = std.f64.cos(angle)
+        let s = std.f64.sin(angle)
+        let start = 0u64
+        while start < CONV_FFT {
+            let wr = 1.0f64
+            let wi = 0.0f64
+            for k in 0..len / 2 {
+                let a = start + k
+                let b = a + len / 2
+                let xr = re[b] * wr - im[b] * wi
+                let xi = re[b] * wi + im[b] * wr
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] += xr
+                im[a] += xi
+                let next = wr * c - wi * s
+                wi = wr * s + wi * c
+                wr = next
+            }
+            start += len
+        }
+        len *= 2
+    }
+    if inverse { for i in 0..CONV_FFT { re[i] /= CONV_FFT.to_f64()
+        im[i] /= CONV_FFT.to_f64() } }
+}
+
+// Bluestein turns the 400-point DFT into a 1024-point convolution.
+priv fn power400(frame: [f32], chirp_re: [f64], chirp_im: [f64], kernel_re: [f64], kernel_im: [f64]) -> Vec<f32> {
+    let re = Vec.filled(CONV_FFT, 0.0f64)
+    let im = Vec.filled(CONV_FFT, 0.0f64)
+    for j in 0..FFT { re[j] = frame[j].to_f64() * chirp_re[j]
+        im[j] = frame[j].to_f64() * chirp_im[j] }
+    fft1024(mut re, mut im, false)
+    for i in 0..CONV_FFT {
+        let r = re[i] * kernel_re[i] - im[i] * kernel_im[i]
+        im[i] = re[i] * kernel_im[i] + im[i] * kernel_re[i]
+        re[i] = r
+    }
+    fft1024(mut re, mut im, true)
+    let power = Vec.filled(BINS, 0.0f32)
+    for k in 0..BINS {
+        let r = re[k] * chirp_re[k] - im[k] * chirp_im[k]
+        let v = re[k] * chirp_im[k] + im[k] * chirp_re[k]
+        power[k] = (r * r + v * v).to_f32()
+    }
+    power
+}
+
 pub fn Model.log_mel(m: Model, audio: [f32]) -> Vec<f32> {
     assert audio.len() >= 320 && audio.len() % HOP == 0
     let frames = audio.len() / HOP
     let power = Vec.filled(frames * BINS, 0.0f32)
-    let co = Vec.filled(BINS * FFT, 0.0f32)
-    let si = Vec.filled(BINS * FFT, 0.0f32)
+    let chirp_re = Vec.filled(FFT, 0.0f64)
+    let chirp_im = Vec.filled(FFT, 0.0f64)
+    let kernel_re = Vec.filled(CONV_FFT, 0.0f64)
+    let kernel_im = Vec.filled(CONV_FFT, 0.0f64)
     let hann = Vec.filled(FFT, 0.0f32)
-    for k in 0..BINS {
-        for j in 0..FFT {
-            let a = -2.0f64 * 3.141592653589793f64 * k.to_f64() * j.to_f64() / FFT.to_f64()
-            co[k * FFT + j] = std.f64.cos(a).to_f32()
-            si[k * FFT + j] = std.f64.sin(a).to_f32()
-        }
+    for j in 0..FFT {
+        let a = -std.f64.PI * j.to_f64() * j.to_f64() / FFT.to_f64()
+        chirp_re[j] = std.f64.cos(a)
+        chirp_im[j] = std.f64.sin(a)
+        kernel_re[j] = chirp_re[j]
+        kernel_im[j] = -chirp_im[j]
+        if j > 0 { kernel_re[CONV_FFT - j] = kernel_re[j]
+            kernel_im[CONV_FFT - j] = kernel_im[j] }
     }
+    fft1024(mut kernel_re, mut kernel_im, false)
     for j in 0..FFT {
         hann[j] = (0.5f64 - 0.5f64 * std.f64.cos(2.0f64 * 3.141592653589793f64 * j.to_f64() / FFT.to_f64())).to_f32()
     }
     for t in 0..frames {
-        for k in 0..BINS {
-            let re = 0.0f32
-            let im = 0.0f32
-            for j in 0..FFT {
-                let at = (t * HOP + j).to_i64() - 200
-                let last = audio.len().to_i64() - 1
-                if at < 0 { at = -at }
-                if at > last { at = 2 * last - at }
-                at = std.num.clamp(at, 0i64, last)
-                let x = audio[at.to_u64()] * hann[j]
-                re += x * co[k * FFT + j]
-                im += x * si[k * FFT + j]
-            }
-            power[t * BINS + k] = re * re + im * im
+        let frame = Vec.filled(FFT, 0.0f32)
+        for j in 0..FFT {
+            let at = (t * HOP + j).to_i64() - 200
+            let last = audio.len().to_i64() - 1
+            if at < 0 { at = -at }
+            if at > last { at = 2 * last - at }
+            at = std.num.clamp(at, 0i64, last)
+            frame[j] = audio[at.to_u64()] * hann[j]
         }
+        let p = power400(frame, chirp_re, chirp_im, kernel_re, kernel_im)
+        for k in 0..BINS { power[t * BINS + k] = p[k] }
     }
     let mel = tinyasr_blood.lid_gemm.gemm(power, frames, m.mel_filters, .None)
     let max = -1000000.0f32
@@ -619,6 +690,52 @@ test "tinylid loads synthetic v1 and detects one candidate" {
     assert p.len() == 2
     assert std.f32.abs(p[0] + p[1] - 1.0f32) < 0.0001f32
     assert m.detect(audio, ["ru"]) == .Some(("ru", 1.0f32))
+}
+test "FFT mel agrees with direct 400-point DFT" {
+    let .Ok(m) = Model.from_bytes(synthetic_bytes()) else { assert false
+        return }
+    let filters = Vec.filled(2 * BINS, 0.0f32)
+    for k in 0..BINS {
+        filters[k] = if k >= 2 && k < 70 { 0.01f32 } else { 0.0f32 }
+        filters[BINS + k] = if k >= 70 && k < 160 { 0.01f32 } else { 0.0f32 }
+    }
+    m.mel_filters = tinyasr_blood.lid_gemm.Packed.from_rows(filters, 2, BINS)
+    let audio = Vec.filled(640, 0.0f32)
+    for i in 0..audio.len() {
+        audio[i] = 0.2f32 * std.f64.sin(std.f64.TAU * 17.0f64 * i.to_f64() / 400.0f64).to_f32()
+            + 0.1f32 * std.f64.cos(std.f64.TAU * 49.0f64 * i.to_f64() / 400.0f64).to_f32()
+    }
+    let got = m.log_mel(audio)
+    let power = Vec.filled(4 * BINS, 0.0f32)
+    for t in 0..4u64 {
+        for k in 0..BINS {
+            let re = 0.0f32
+            let im = 0.0f32
+            for j in 0..FFT {
+                let at = (t * HOP + j).to_i64() - 200
+                let last = audio.len().to_i64() - 1
+                if at < 0 { at = -at }
+                if at > last { at = 2 * last - at }
+                at = std.num.clamp(at, 0i64, last)
+                let window = (0.5f64 - 0.5f64 * std.f64.cos(std.f64.TAU * j.to_f64() / FFT.to_f64())).to_f32()
+                let x = audio[at.to_u64()] * window
+                let phase = -std.f64.TAU * k.to_f64() * j.to_f64() / FFT.to_f64()
+                re += x * std.f64.cos(phase).to_f32()
+                im += x * std.f64.sin(phase).to_f32()
+            }
+            power[t * BINS + k] = re * re + im * im
+        }
+    }
+    let want = tinyasr_blood.lid_gemm.gemm(power, 4, m.mel_filters, .None)
+    let max = -1000000.0f32
+    for i in 0..want.len() {
+        want[i] = std.f32.ln(std.f32.max(want[i], 0.0000000001f32)) * 0.4342944819f32
+        max = std.f32.max(max, want[i])
+    }
+    for i in 0..want.len() {
+        want[i] = (std.f32.max(want[i], max - 8.0f32) + 4.0f32) / 4.0f32
+        assert std.f32.abs(got[i] - want[i]) < 0.0001f32
+    }
 }
 test "tinylid rejects malformed binary and quantization groups" {
     assert Model.from_bytes([]).is_err()

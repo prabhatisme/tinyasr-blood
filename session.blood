@@ -115,6 +115,7 @@ pub struct Session {
     pub finished: bool
     pub last_shown: str
     pub para_state: tinyasr_blood.tinypar.ParaState
+    pub committed: Vec<Vec<tinyasr_blood.Word>>
 }
 
 pub fn Session.new(m: tinyasr_blood.Models, lang: str, opt: tinyasr_blood.Options) -> Result<Session, str> {
@@ -123,7 +124,7 @@ pub fn Session.new(m: tinyasr_blood.Models, lang: str, opt: tinyasr_blood.Option
         models: m.clone(), lang_index: index, options: opt, stream: m.asr.stream(index), stream_tokens: [],
         pending: [], audio: [], flags: [], vad_state: tinyasr_blood.vad.VadState.new(), vad_buf: [], voiced: false,
         spoke: false, quiet: 0, open0: 0, base: 0, open: [], sure: [], heard: 0, previous_ends: [], current_ends: [], decoded_samples: 0, last_end: 0.0f64, ended: true,
-        full_at: 0, dirty: false, gap: 0, context_len: 0, context_graph: .None, finished: false, last_shown: "", para_state: tinyasr_blood.tinypar.ParaState.new()
+        full_at: 0, dirty: false, gap: 0, context_len: 0, context_graph: .None, finished: false, last_shown: "", para_state: tinyasr_blood.tinypar.ParaState.new(), committed: []
     })
 }
 
@@ -185,6 +186,7 @@ priv fn Session.freeze(mut s: Session, n: u64, cut: u64, ctx: u64, mut events: V
     if s.ended { ws[0].w = tinyasr_blood.text.cap(ws[0].w) }
     let words = emit(tinyasr_blood.text.balance_quotes(ws), s.models, s.lang_index, s.flags, s.base, s.last_end)
     if s.models.para is .Some(para) {
+        s.committed.push(words.clone())
         words = s.para_state.format_piece(para, words, [], s.models.asr.langs[s.lang_index].code)
     }
     if !words.is_empty() { s.last_end = words[words.len() - 1].end.to_f64() }
@@ -366,7 +368,57 @@ pub fn Session.finish(mut s: Session) -> Vec<tinyasr_blood.Event> {
     }
     s.stream_tokens = []
     s.display(mut events)
+    if s.models.para is .Some(para) {
+        let total = 0u64
+        for piece in s.committed {
+            for part in tinyasr_blood.tinypar.ParaState.split_texts(piece) { total += std.text.char_count(part) }
+        }
+        if s.committed.len() >= 2 && total >= tinyasr_blood.tinypar.MIN_PARA_CHARS {
+            events.push(tinyasr_blood.Event.Replace(para.format_all(s.committed, s.models.asr.langs[s.lang_index].code)))
+        }
+        s.committed = []
+    }
     events
+}
+
+// Reject clock regressions and invalid budgets before a caller schedules more work.
+pub fn clock_budget_elapsed(start: f64, now: f64, budget: f64) -> bool {
+    start >= 0.0f64 && now >= start && budget >= 0.0f64 && now - start >= budget
+}
+
+test "clock budget requires monotonic time" {
+    assert !clock_budget_elapsed(5.0f64, 4.0f64, 1.0f64)
+    assert !clock_budget_elapsed(5.0f64, 6.0f64, -1.0f64)
+    assert !clock_budget_elapsed(5.0f64, 5.9f64, 1.0f64)
+    assert clock_budget_elapsed(5.0f64, 6.0f64, 1.0f64)
+}
+
+test "finish replaces committed words with full-context tinypar formatting" {
+    let files = tinyasr_blood.Files { asr: tinyasr_blood.model.synthetic_tzf_bytes(), vad: tinyasr_blood.vad.synthetic_onnx_bytes() }
+    let .Ok(models) = tinyasr_blood.Models.load(files) else { assert false
+        return }
+    assert models.set_para(tinyasr_blood.tinypar.synthetic_bytes()).is_ok()
+    let .Ok(s) = Session.new(models, "en", tinyasr_blood.Options.default()) else { assert false
+        return }
+    let sentence = ""
+    for _ in 0..20u64 { sentence.push("A longer thought ") }
+    sentence.push("ends.")
+    let first = tinyasr_blood.Word { text: sentence.clone(), start: 0.0f32, end: 1.0f32, join: false }
+    let second = tinyasr_blood.Word { text: sentence, start: 1.0f32, end: 2.0f32, join: false }
+    s.committed.push([first].to_vec())
+    s.committed.push([second].to_vec())
+    let events = s.finish()
+    let replaced = false
+    for e in events {
+        if e is .Replace(words) {
+            replaced = true
+            assert words.len() >= 2
+            assert words[0].start == 0.0f32
+            assert words[words.len() - 1].end == 2.0f32
+        }
+    }
+    assert replaced
+    assert s.finish().is_empty()
 }
 
 test "compress keeps speech and bounded pause" {
