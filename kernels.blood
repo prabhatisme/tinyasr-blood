@@ -313,28 +313,203 @@ pub fn quant_gemm(a: [f32], m: u64, q: Quant, bias: Option<[f32]>) -> Vec<f32> {
         } }
         return out
     }
-    let aq = Vec.filled(q.k, 0i8)
-    let act_scales = Vec.filled(ng, 0.0f32)
+    let aq = Vec.filled(m * q.k, 0i8)
+    let act_scales = Vec.filled(m * ng, 0.0f32)
     for i in 0..m {
+        let row_off = i * q.k
+        let sc_off = i * ng
         for g in 0..ng {
-            let start = i * q.k + g * q.group
+            let start = row_off + g * q.group
             let max = 0.0f32
             for p in 0..q.group { max = std.f32.max(max, std.f32.abs(a[start + p])) }
-            act_scales[g] = max / 127.0f32
-            for p in 0..q.group {
-                let v = if max > 0.0f32 { std.f32.round(a[start + p] / act_scales[g]) } else { 0.0f32 }
-                aq[g * q.group + p] = std.f32.max(-127.0f32, std.f32.min(127.0f32, v)).to_i8()
+            if max > 0.0f32 {
+                let s = max / 127.0f32
+                act_scales[sc_off + g] = s
+                for p in 0..q.group {
+                    let v = std.f32.round(a[start + p] / s)
+                    aq[start + p] = std.f32.max(-127.0f32, std.f32.min(127.0f32, v)).to_i8()
+                }
             }
         }
-        let j = 0u64
-        while j + 4 <= q.n {
-            let s0 = if bias is .Some(v) { v[j] } else { 0.0f32 }
-            let s1 = if bias is .Some(v) { v[j + 1] } else { 0.0f32 }
-            let s2 = if bias is .Some(v) { v[j + 2] } else { 0.0f32 }
-            let s3 = if bias is .Some(v) { v[j + 3] } else { 0.0f32 }
+    }
+    let has_tail16 = q.group % 32 != 0
+    let j = 0u64
+    // 2D tile: 2 output rows x 4 input rows reuses each loaded weight vector across 4 frames.
+    if m >= 4 {
+        while j + 2 <= q.n {
+            let b0 = if bias is .Some(v) { v[j] } else { 0.0f32 }
+            let b1 = if bias is .Some(v) { v[j + 1] } else { 0.0f32 }
+            let i = 0u64
+            while i + 4 <= m {
+                let s00 = b0
+                let s01 = b1
+                let s10 = b0
+                let s11 = b1
+                let s20 = b0
+                let s21 = b1
+                let s30 = b0
+                let s31 = b1
+                let r0 = i * q.k
+                let r1 = r0 + q.k
+                let r2 = r1 + q.k
+                let r3 = r2 + q.k
+                let wrow0 = j * q.k
+                let wrow1 = wrow0 + q.k
+                for g in 0..ng {
+                    let base = g * q.group
+                    let w0 = wrow0 + base
+                    let w1 = wrow1 + base
+                    let c00 = std.simd.i32x8.splat(0)
+                    let c01 = std.simd.i32x8.splat(0)
+                    let c10 = std.simd.i32x8.splat(0)
+                    let c11 = std.simd.i32x8.splat(0)
+                    let c20 = std.simd.i32x8.splat(0)
+                    let c21 = std.simd.i32x8.splat(0)
+                    let c30 = std.simd.i32x8.splat(0)
+                    let c31 = std.simd.i32x8.splat(0)
+                    let p = 0u64
+                    while p + 32 <= q.group {
+                        let wv0 = std.simd.i8x32.load_slice(q.rows, w0 + p)
+                        let wv1 = std.simd.i8x32.load_slice(q.rows, w1 + p)
+                        let av0 = std.simd.i8x32.load_slice(aq, r0 + base + p)
+                        let av1 = std.simd.i8x32.load_slice(aq, r1 + base + p)
+                        let av2 = std.simd.i8x32.load_slice(aq, r2 + base + p)
+                        let av3 = std.simd.i8x32.load_slice(aq, r3 + base + p)
+                        c00 = std.simd.i8x32.sdot(c00, av0, wv0)
+                        c01 = std.simd.i8x32.sdot(c01, av0, wv1)
+                        c10 = std.simd.i8x32.sdot(c10, av1, wv0)
+                        c11 = std.simd.i8x32.sdot(c11, av1, wv1)
+                        c20 = std.simd.i8x32.sdot(c20, av2, wv0)
+                        c21 = std.simd.i8x32.sdot(c21, av2, wv1)
+                        c30 = std.simd.i8x32.sdot(c30, av3, wv0)
+                        c31 = std.simd.i8x32.sdot(c31, av3, wv1)
+                        p += 32
+                    }
+                    let d00 = std.simd.i32x8.reduce_add(c00)
+                    let d01 = std.simd.i32x8.reduce_add(c01)
+                    let d10 = std.simd.i32x8.reduce_add(c10)
+                    let d11 = std.simd.i32x8.reduce_add(c11)
+                    let d20 = std.simd.i32x8.reduce_add(c20)
+                    let d21 = std.simd.i32x8.reduce_add(c21)
+                    let d30 = std.simd.i32x8.reduce_add(c30)
+                    let d31 = std.simd.i32x8.reduce_add(c31)
+                    if has_tail16 {
+                        let wv0 = std.simd.i8x16.load_slice(q.rows, w0 + p)
+                        let wv1 = std.simd.i8x16.load_slice(q.rows, w1 + p)
+                        let av0 = std.simd.i8x16.load_slice(aq, r0 + base + p)
+                        let av1 = std.simd.i8x16.load_slice(aq, r1 + base + p)
+                        let av2 = std.simd.i8x16.load_slice(aq, r2 + base + p)
+                        let av3 = std.simd.i8x16.load_slice(aq, r3 + base + p)
+                        let z = std.simd.i32x4.splat(0)
+                        d00 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av0, wv0))
+                        d01 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av0, wv1))
+                        d10 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av1, wv0))
+                        d11 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av1, wv1))
+                        d20 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av2, wv0))
+                        d21 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av2, wv1))
+                        d30 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av3, wv0))
+                        d31 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av3, wv1))
+                    }
+                    let ws0 = q.scales[j * ng + g]
+                    let ws1 = q.scales[(j + 1) * ng + g]
+                    let f0 = act_scales[i * ng + g]
+                    let f1 = act_scales[(i + 1) * ng + g]
+                    let f2 = act_scales[(i + 2) * ng + g]
+                    let f3 = act_scales[(i + 3) * ng + g]
+                    s00 += d00.to_f32() * (f0 * ws0)
+                    s01 += d01.to_f32() * (f0 * ws1)
+                    s10 += d10.to_f32() * (f1 * ws0)
+                    s11 += d11.to_f32() * (f1 * ws1)
+                    s20 += d20.to_f32() * (f2 * ws0)
+                    s21 += d21.to_f32() * (f2 * ws1)
+                    s30 += d30.to_f32() * (f3 * ws0)
+                    s31 += d31.to_f32() * (f3 * ws1)
+                }
+                out[i * q.n + j] = s00
+                out[i * q.n + j + 1] = s01
+                out[(i + 1) * q.n + j] = s10
+                out[(i + 1) * q.n + j + 1] = s11
+                out[(i + 2) * q.n + j] = s20
+                out[(i + 2) * q.n + j + 1] = s21
+                out[(i + 3) * q.n + j] = s30
+                out[(i + 3) * q.n + j + 1] = s31
+                i += 4
+            }
+            while i < m {
+                let s0 = b0
+                let s1 = b1
+                let r0 = i * q.k
+                let wrow0 = j * q.k
+                let wrow1 = wrow0 + q.k
+                for g in 0..ng {
+                    let base = g * q.group
+                    let c0 = std.simd.i32x8.splat(0)
+                    let c1 = std.simd.i32x8.splat(0)
+                    let p = 0u64
+                    while p + 32 <= q.group {
+                        let av = std.simd.i8x32.load_slice(aq, r0 + base + p)
+                        c0 = std.simd.i8x32.sdot(c0, av, std.simd.i8x32.load_slice(q.rows, wrow0 + base + p))
+                        c1 = std.simd.i8x32.sdot(c1, av, std.simd.i8x32.load_slice(q.rows, wrow1 + base + p))
+                        p += 32
+                    }
+                    let d0 = std.simd.i32x8.reduce_add(c0)
+                    let d1 = std.simd.i32x8.reduce_add(c1)
+                    if has_tail16 {
+                        let av = std.simd.i8x16.load_slice(aq, r0 + base + p)
+                        let z = std.simd.i32x4.splat(0)
+                        d0 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av, std.simd.i8x16.load_slice(q.rows, wrow0 + base + p)))
+                        d1 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av, std.simd.i8x16.load_slice(q.rows, wrow1 + base + p)))
+                    }
+                    let f0 = act_scales[i * ng + g]
+                    s0 += d0.to_f32() * (f0 * q.scales[j * ng + g])
+                    s1 += d1.to_f32() * (f0 * q.scales[(j + 1) * ng + g])
+                }
+                out[i * q.n + j] = s0
+                out[i * q.n + j + 1] = s1
+                i += 1
+            }
+            j += 2
+        }
+        while j < q.n {
+            let b0 = if bias is .Some(v) { v[j] } else { 0.0f32 }
+            let wrow0 = j * q.k
+            for i in 0..m {
+                let sum = b0
+                let r0 = i * q.k
+                for g in 0..ng {
+                    let base = g * q.group
+                    let c0 = std.simd.i32x8.splat(0)
+                    let p = 0u64
+                    while p + 32 <= q.group {
+                        c0 = std.simd.i8x32.sdot(c0, std.simd.i8x32.load_slice(aq, r0 + base + p), std.simd.i8x32.load_slice(q.rows, wrow0 + base + p))
+                        p += 32
+                    }
+                    let d0 = std.simd.i32x8.reduce_add(c0)
+                    if has_tail16 {
+                        let z = std.simd.i32x4.splat(0)
+                        d0 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, std.simd.i8x16.load_slice(aq, r0 + base + p), std.simd.i8x16.load_slice(q.rows, wrow0 + base + p)))
+                    }
+                    sum += d0.to_f32() * (act_scales[i * ng + g] * q.scales[j * ng + g])
+                }
+                out[i * q.n + j] = sum
+            }
+            j += 1
+        }
+        return out
+    }
+    // Small-m path (decoder/joiner single-row calls): reuse activation vector across 4 output rows.
+    for i in 0..m {
+        let r0 = i * q.k
+        let sc_off = i * ng
+        let jj = 0u64
+        while jj + 4 <= q.n {
+            let s0 = if bias is .Some(v) { v[jj] } else { 0.0f32 }
+            let s1 = if bias is .Some(v) { v[jj + 1] } else { 0.0f32 }
+            let s2 = if bias is .Some(v) { v[jj + 2] } else { 0.0f32 }
+            let s3 = if bias is .Some(v) { v[jj + 3] } else { 0.0f32 }
             for g in 0..ng {
                 let base = g * q.group
-                let w0 = j * q.k + base
+                let w0 = jj * q.k + base
                 let w1 = w0 + q.k
                 let w2 = w1 + q.k
                 let w3 = w2 + q.k
@@ -342,58 +517,58 @@ pub fn quant_gemm(a: [f32], m: u64, q: Quant, bias: Option<[f32]>) -> Vec<f32> {
                 let a1 = std.simd.i32x8.splat(0)
                 let a2 = std.simd.i32x8.splat(0)
                 let a3 = std.simd.i32x8.splat(0)
-                let t0 = std.simd.i32x4.splat(0)
-                let t1 = std.simd.i32x4.splat(0)
-                let t2 = std.simd.i32x4.splat(0)
-                let t3 = std.simd.i32x4.splat(0)
                 let p = 0u64
                 while p + 32 <= q.group {
-                    let av = std.simd.i8x32.load_slice(aq, base + p)
+                    let av = std.simd.i8x32.load_slice(aq, r0 + base + p)
                     a0 = std.simd.i8x32.sdot(a0, av, std.simd.i8x32.load_slice(q.rows, w0 + p))
                     a1 = std.simd.i8x32.sdot(a1, av, std.simd.i8x32.load_slice(q.rows, w1 + p))
                     a2 = std.simd.i8x32.sdot(a2, av, std.simd.i8x32.load_slice(q.rows, w2 + p))
                     a3 = std.simd.i8x32.sdot(a3, av, std.simd.i8x32.load_slice(q.rows, w3 + p))
                     p += 32
                 }
-                while p + 16 <= q.group {
-                    let av = std.simd.i8x16.load_slice(aq, base + p)
-                    t0 = std.simd.i8x16.sdot(t0, av, std.simd.i8x16.load_slice(q.rows, w0 + p))
-                    t1 = std.simd.i8x16.sdot(t1, av, std.simd.i8x16.load_slice(q.rows, w1 + p))
-                    t2 = std.simd.i8x16.sdot(t2, av, std.simd.i8x16.load_slice(q.rows, w2 + p))
-                    t3 = std.simd.i8x16.sdot(t3, av, std.simd.i8x16.load_slice(q.rows, w3 + p))
-                    p += 16
+                let d0 = std.simd.i32x8.reduce_add(a0)
+                let d1 = std.simd.i32x8.reduce_add(a1)
+                let d2 = std.simd.i32x8.reduce_add(a2)
+                let d3 = std.simd.i32x8.reduce_add(a3)
+                if has_tail16 {
+                    let av = std.simd.i8x16.load_slice(aq, r0 + base + p)
+                    let z = std.simd.i32x4.splat(0)
+                    d0 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av, std.simd.i8x16.load_slice(q.rows, w0 + p)))
+                    d1 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av, std.simd.i8x16.load_slice(q.rows, w1 + p)))
+                    d2 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av, std.simd.i8x16.load_slice(q.rows, w2 + p)))
+                    d3 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, av, std.simd.i8x16.load_slice(q.rows, w3 + p)))
                 }
-                let factor = act_scales[g]
-                s0 += (std.simd.i32x8.reduce_add(a0) + std.simd.i32x4.reduce_add(t0)).to_f32() * (factor * q.scales[j * ng + g])
-                s1 += (std.simd.i32x8.reduce_add(a1) + std.simd.i32x4.reduce_add(t1)).to_f32() * (factor * q.scales[(j + 1) * ng + g])
-                s2 += (std.simd.i32x8.reduce_add(a2) + std.simd.i32x4.reduce_add(t2)).to_f32() * (factor * q.scales[(j + 2) * ng + g])
-                s3 += (std.simd.i32x8.reduce_add(a3) + std.simd.i32x4.reduce_add(t3)).to_f32() * (factor * q.scales[(j + 3) * ng + g])
+                let factor = act_scales[sc_off + g]
+                s0 += d0.to_f32() * (factor * q.scales[jj * ng + g])
+                s1 += d1.to_f32() * (factor * q.scales[(jj + 1) * ng + g])
+                s2 += d2.to_f32() * (factor * q.scales[(jj + 2) * ng + g])
+                s3 += d3.to_f32() * (factor * q.scales[(jj + 3) * ng + g])
             }
-            out[i * q.n + j] = s0
-            out[i * q.n + j + 1] = s1
-            out[i * q.n + j + 2] = s2
-            out[i * q.n + j + 3] = s3
-            j += 4
+            out[i * q.n + jj] = s0
+            out[i * q.n + jj + 1] = s1
+            out[i * q.n + jj + 2] = s2
+            out[i * q.n + jj + 3] = s3
+            jj += 4
         }
-        while j < q.n {
-            let sum = if bias is .Some(v) { v[j] } else { 0.0f32 }
+        while jj < q.n {
+            let sum = if bias is .Some(v) { v[jj] } else { 0.0f32 }
             for g in 0..ng {
-                let acc32 = std.simd.i32x8.splat(0)
-                let acc16 = std.simd.i32x4.splat(0)
                 let base = g * q.group
+                let acc32 = std.simd.i32x8.splat(0)
                 let p = 0u64
                 while p + 32 <= q.group {
-                    acc32 = std.simd.i8x32.sdot(acc32, std.simd.i8x32.load_slice(aq, base + p), std.simd.i8x32.load_slice(q.rows, j * q.k + base + p))
+                    acc32 = std.simd.i8x32.sdot(acc32, std.simd.i8x32.load_slice(aq, r0 + base + p), std.simd.i8x32.load_slice(q.rows, jj * q.k + base + p))
                     p += 32
                 }
-                while p + 16 <= q.group {
-                    acc16 = std.simd.i8x16.sdot(acc16, std.simd.i8x16.load_slice(aq, base + p), std.simd.i8x16.load_slice(q.rows, j * q.k + base + p))
-                    p += 16
+                let d0 = std.simd.i32x8.reduce_add(acc32)
+                if has_tail16 {
+                    let z = std.simd.i32x4.splat(0)
+                    d0 += std.simd.i32x4.reduce_add(std.simd.i8x16.sdot(z, std.simd.i8x16.load_slice(aq, r0 + base + p), std.simd.i8x16.load_slice(q.rows, jj * q.k + base + p)))
                 }
-                sum += (std.simd.i32x8.reduce_add(acc32) + std.simd.i32x4.reduce_add(acc16)).to_f32() * (act_scales[g] * q.scales[j * ng + g])
+                sum += d0.to_f32() * (act_scales[sc_off + g] * q.scales[jj * ng + g])
             }
-            out[i * q.n + j] = sum
-            j += 1
+            out[i * q.n + jj] = sum
+            jj += 1
         }
     }
     out
@@ -434,9 +609,13 @@ pub fn quantf_gemm(a: [f32], m: u64, q: QuantF, bias: Option<[f32]>) -> Vec<f32>
         let max = 0.0f32
         for p in 0..q.k { max = std.f32.max(max, std.f32.abs(a[i * q.k + p])) }
         let scale = max / 127.0f32
-        for p in 0..q.k {
-            let v = if max > 0.0f32 { std.f32.round(a[i * q.k + p] / scale) } else { 0.0f32 }
-            aq[p] = std.f32.max(-127.0f32, std.f32.min(127.0f32, v)).to_i8()
+        if max > 0.0f32 {
+            for p in 0..q.k {
+                let v = std.f32.round(a[i * q.k + p] / scale)
+                aq[p] = std.f32.max(-127.0f32, std.f32.min(127.0f32, v)).to_i8()
+            }
+        } else {
+            for p in 0..q.k { aq[p] = 0i8 }
         }
         let j = 0u64
         while j + 4 <= q.n {

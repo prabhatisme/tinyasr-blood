@@ -32,6 +32,7 @@ Note: Encoder intermediate tensor diff and `fbank` elementwise max abs diff were
 | Implementation | Load (ms) | Decode (s) | RTF (decode / audio) | Wall (s) | Peak RSS (bytes) |
 | --- | --- | --- | --- | --- | --- |
 | Rust default SIMD (`sdot`) | 187.565 | 0.135053 | 0.025882 | 0.64 | 85,983,232 (82.0 MiB) |
+| Blood v0.0.28 (2D tiled `i8x32.sdot`, 2x4) | 172.392 | 1.804269 | 0.345778 | 2.41 | 313,769,984 (299.2 MiB) |
 | Blood v0.0.28 (tiled `i8x32.sdot`, single buffer) | 172.392 | 1.953750 | 0.374425 | 2.21 | 315,375,616 (300.8 MiB) |
 | Blood v0.0.28 (`std.simd.i8x16.sdot`, dual buffer) | 172.392 | 2.218371 | 0.425138 | 2.47 | 376,111,104 (358.7 MiB) |
 | Rust scalar (`TINYASR_KERNEL=scalar`) | 166.970 | 11.029710 | 2.113781 | 11.21 | 86,507,520 (82.5 MiB) |
@@ -42,6 +43,7 @@ Note: Encoder intermediate tensor diff and `fbank` elementwise max abs diff were
 | Implementation | Load (ms) | Decode (s) | RTF (decode / audio) | Wall (s) | Peak RSS (bytes) |
 | --- | --- | --- | --- | --- | --- |
 | Rust default SIMD (`sdot`) | 108.254 | 0.157184 | 0.025798 | 0.27 | 88,588,288 (84.5 MiB) |
+| Blood v0.0.28 (2D tiled `i8x32.sdot`, 2x4) | 162.648 | 2.103770 | 0.345291 | 2.32 | 324,501,504 (309.5 MiB) |
 | Blood v0.0.28 (tiled `i8x32.sdot`, single buffer) | 162.648 | 2.236191 | 0.367025 | 2.45 | 322,125,824 (307.2 MiB) |
 | Blood v0.0.28 (`std.simd.i8x16.sdot`, dual buffer) | 162.648 | 2.554243 | 0.419227 | 2.81 | 381,370,368 (363.7 MiB) |
 | Rust scalar (`TINYASR_KERNEL=scalar`) | 116.572 | 12.670664 | 2.079630 | 12.79 | 89,210,880 (85.1 MiB) |
@@ -50,10 +52,10 @@ Note: Encoder intermediate tensor diff and `fbank` elementwise max abs diff were
 ### Key Takeaways
 
 - **Accuracy:** Exact transcript **and** exact word-timestamp parity on both real speech clips against `en-es-it-pt.tzf` (13/13 on `clip1`, 15/15 on `clip2`). Switching activation quantization to exact round-to-nearest fixed the previous 2 word-boundary shifts on `clip1`.
-- **SIMD speedup inside Blood:** Moving from scalar `quant_gemm` to 4-row tiled `std.simd.i8x32.sdot` / `i8x16.sdot` cut decode time by **12.6x** (`24.60 s -> 1.95 s` on `clip1`, `28.30 s -> 2.24 s` on `clip2`), reaching **~2.7x faster than real time** (`0.37` RTF).
-- **Speed vs. scalar Rust:** Blood `i8x32.sdot` is **~5.7x faster** than `TINYASR_KERNEL=scalar` Rust (`0.37` vs `2.08–2.11` RTF).
-- **Memory drop:** Removing duplicate packed `q4`/`q8` buffers inside `Quant` lowered peak RSS by **~57–70 MiB** (`358.7 -> 300.8 MiB` on `clip1`, `363.7 -> 307.2 MiB` on `clip2`).
-- **Speed gap vs. default SIMD Rust:** Upstream Rust's tiled NEON `sdot` kernels (`0.026` RTF, ~38.7x real time) remain **~14.4x faster** than Blood's current 4-row `sdot` loop.
+- **SIMD speedup inside Blood:** Moving from scalar `quant_gemm` to 2D-tiled (2 output × 4 input) `std.simd.i8x32.sdot` / `i8x16.sdot` cut decode time by **13.6x** (`24.60 s -> 1.80 s` on `clip1`, `28.30 s -> 2.10 s` on `clip2`), reaching **~2.9x faster than real time** (`0.35` RTF).
+- **Speed vs. scalar Rust:** Blood 2D-tiled `i8x32.sdot` is **~6.1x faster** than `TINYASR_KERNEL=scalar` Rust (`0.35` vs `2.08–2.11` RTF).
+- **Memory drop:** Removing duplicate packed `q4`/`q8` buffers inside `Quant` lowered peak RSS by **~54–59 MiB** (`358.7 -> 299.2 MiB` on `clip1`, `363.7 -> 309.5 MiB` on `clip2`).
+- **Speed gap vs. default SIMD Rust:** Upstream Rust's tiled NEON `sdot` kernels (`0.026` RTF, ~38.7x real time) remain **~13.4x faster** than Blood's current 2D `sdot` loop.
 
 ## Binary Size
 
